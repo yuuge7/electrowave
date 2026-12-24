@@ -4,7 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
 import '../services/tray_service.dart';
 import '../theme/app_theme.dart';
-import '../../features/library/providers/library_provider.dart';
+
 import '../../features/player/providers/player_provider.dart';
 import '../../features/player/providers/queue_provider.dart';
 import '../../features/player/providers/sleep_timer_provider.dart';
@@ -22,10 +22,7 @@ class BottomPlayerBar extends ConsumerWidget {
     final player = ref.watch(playerProvider);
     final controller = ref.read(playbackControllerProvider);
     final engine = ref.read(audioEngineProvider);
-    final snapshot = ref.watch(currentTrackProvider);
-    final track = snapshot == null
-        ? null
-        : ref.watch(liveTrackProvider(snapshot.id)).value ?? snapshot;
+    final track = ref.watch(liveCurrentTrackProvider);
     final info = Row(
       children: [
         ArtThumb(path: track?.coverArtPath, size: 44),
@@ -129,30 +126,32 @@ class BottomPlayerBar extends ConsumerWidget {
           ),
       ],
     );
-    final volume = StreamBuilder<double>(
-      stream: player.stream.volume,
-      initialData: player.state.volume,
-      builder: (_, s) {
-        final value = (s.data ?? 100).clamp(0.0, 100.0);
+    final volume = Consumer(
+      builder: (_, ref, _) {
+        final value = ref.watch(playerVolumeProvider);
         return SizedBox(
           width: 164,
           child: Row(
             children: [
               IconButton(
                 tooltip: value == 0 ? 'Unmute' : 'Mute',
-                onPressed: () => controller.setVolume(value == 0 ? 100 : 0),
+                onPressed: ref.read(playerVolumeProvider.notifier).toggleMute,
                 icon: Icon(
                   value == 0 ? Icons.volume_off : Icons.volume_up,
                   size: 20,
                 ),
               ),
               Expanded(
-                child: Slider(
-                  value: value,
-                  max: 100,
-                  semanticFormatterCallback: (v) =>
-                      'Volume ${v.round()} percent',
-                  onChanged: controller.setVolume,
+                // A slider that was clicked keeps the focus and takes over the
+                // arrow keys, which seek and change the volume app-wide.
+                child: ExcludeFocus(
+                  child: Slider(
+                    value: value,
+                    max: 100,
+                    semanticFormatterCallback: (v) =>
+                        'Volume ${v.round()} percent',
+                    onChanged: controller.setVolume,
+                  ),
                 ),
               ),
             ],
@@ -197,19 +196,21 @@ class BottomPlayerBar extends ConsumerWidget {
                           ),
                         ),
                         Expanded(
-                          child: Slider(
-                            value: current,
-                            max: max > 0 ? max : 1,
-                            semanticFormatterCallback: (v) =>
-                                'Seek to ${_time(Duration(milliseconds: v.round()))}',
-                            onChanged: max <= 0
-                                ? null
-                                : (v) {
-                                    engine.noteUserActivity();
-                                    controller.seek(
-                                      Duration(milliseconds: v.round()),
-                                    );
-                                  },
+                          child: ExcludeFocus(
+                            child: Slider(
+                              value: current,
+                              max: max > 0 ? max : 1,
+                              semanticFormatterCallback: (v) =>
+                                  'Seek to ${_time(Duration(milliseconds: v.round()))}',
+                              onChanged: max <= 0
+                                  ? null
+                                  : (v) {
+                                      engine.noteUserActivity();
+                                      controller.seek(
+                                        Duration(milliseconds: v.round()),
+                                      );
+                                    },
+                            ),
                           ),
                         ),
                         Text(

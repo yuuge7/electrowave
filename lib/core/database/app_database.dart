@@ -356,6 +356,18 @@ class AppDatabase extends _$AppDatabase {
     }
   }
 
+  /// Substring match on what the user typed: "100%" is not a pattern.
+  static Expression<bool> _contains(Expression<String> column, String text) {
+    final literal = text.trim().replaceAllMapped(
+      RegExp(r'[\\%_]'),
+      (match) => '\\${match[0]}',
+    );
+    return coalesce([
+      column.like('%$literal%', escapeChar: r'\'),
+      const Constant(false),
+    ]);
+  }
+
   // -------------------------------------------------------------------------
   // Library
   // -------------------------------------------------------------------------
@@ -368,10 +380,12 @@ class AppDatabase extends _$AppDatabase {
     final query = select(tracks)..where((t) => t.isDeleted.equals(false));
 
     if (search.trim().isNotEmpty) {
-      final needle = '%${search.trim()}%';
       query.where(
         (t) =>
-            t.title.like(needle) | t.artist.like(needle) | t.album.like(needle),
+            _contains(t.title, search) |
+            _contains(t.artist, search) |
+            _contains(t.album, search) |
+            _contains(t.albumArtist, search),
       );
     }
 
@@ -403,6 +417,15 @@ class AppDatabase extends _$AppDatabase {
 
   Future<Track?> trackById(int id) =>
       (select(tracks)..where((t) => t.id.equals(id))).getSingleOrNull();
+
+  Stream<Set<int>> watchUnavailableIds() {
+    final query = selectOnly(tracks)
+      ..addColumns([tracks.id])
+      ..where(tracks.isDeleted.equals(true) | tracks.isMissing.equals(true));
+    return query.watch().map(
+      (rows) => {for (final row in rows) row.read(tracks.id)!},
+    );
+  }
 
   /// Live row for one track, so a screen holding a Track snapshot (the player
   /// bar, for instance) still reflects favourite and tag edits.
@@ -512,13 +535,22 @@ class AppDatabase extends _$AppDatabase {
         artistCount,
       ])
       ..where(tracks.isDeleted.equals(false))
-      ..groupBy([tracks.album, identity])
+      ..groupBy(
+        [tracks.album, identity],
+        // Per album, not per track: a match on one guest artist must not make
+        // the album look like it only has that one song.
+        having: search.trim().isEmpty
+            ? null
+            : tracks.id
+                  .count(
+                    filter:
+                        _contains(tracks.album, search) |
+                        _contains(tracks.artist, search) |
+                        _contains(tracks.albumArtist, search),
+                  )
+                  .isBiggerThanValue(0),
+      )
       ..orderBy([OrderingTerm.asc(tracks.album.collate(Collate.noCase))]);
-
-    if (search.trim().isNotEmpty) {
-      final needle = '%${search.trim()}%';
-      query.where(tracks.album.like(needle) | tracks.artist.like(needle));
-    }
 
     return query.map((row) {
       final distinctArtists = row.read(artistCount) ?? 0;
@@ -549,7 +581,7 @@ class AppDatabase extends _$AppDatabase {
       ..orderBy([OrderingTerm.asc(tracks.artist.collate(Collate.noCase))]);
 
     if (search.trim().isNotEmpty) {
-      query.where(tracks.artist.like('%${search.trim()}%'));
+      query.where(_contains(tracks.artist, search));
     }
 
     return query
@@ -700,7 +732,7 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
-  Future<int> emptyTrash() async {
+  Future<int> emptyTrash() => transaction(() async {
     final removed = await (select(
       tracks,
     )..where((t) => t.isDeleted.equals(true))).get();
@@ -708,7 +740,17 @@ class AppDatabase extends _$AppDatabase {
       await purgeTrack(track.id);
     }
     return removed.length;
-  }
+  });
+
+  /// Drops every track, playlist and statistic. All or nothing: a half-cleared
+  /// library would keep playlists full of songs that no longer exist.
+  Future<void> clearLibrary() => transaction(() async {
+    await delete(listeningSessions).go();
+    await delete(playbackHistory).go();
+    await delete(playlistTracks).go();
+    await delete(playlists).go();
+    await delete(tracks).go();
+  });
 
   // -------------------------------------------------------------------------
   // Play tracking
@@ -921,6 +963,34 @@ class AppDatabase extends _$AppDatabase {
         PlaylistsCompanion(name: Value(name)),
       );
 
+  /// Returns the memberships, including those of tracks that are currently
+  /// removed from the library, for [restorePlaylist].
+  Future<List<PlaylistTrack>> deletePlaylist(int id) => transaction(() async {
+    final members = await (select(
+      playlistTracks,
+    )..where((pt) => pt.playlistId.equals(id))).get();
+    await (delete(
+      playlistTracks,
+    )..where((pt) => pt.playlistId.equals(id))).go();
+    await (delete(playlists)..where((pl) => pl.id.equals(id))).go();
+    return members;
+  });
+
+  /// Undoes [deletePlaylist].
+  Future<void> restorePlaylist(
+    Playlist playlist,
+    List<PlaylistTrack> members,
+  ) => transaction(() async {
+    await into(playlists).insert(playlist, mode: InsertMode.insertOrIgnore);
+    final existing = {for (final track in await select(tracks).get()) track.id};
+    await batch(
+      (b) => b.insertAll(playlistTracks, [
+        for (final member in members)
+          if (existing.contains(member.trackId)) member,
+      ], mode: InsertMode.insertOrIgnore),
+    );
+  });
+
   /// Playlist contents in their manual order.
   Stream<List<Track>> watchPlaylistTracks(int playlistId) {
     final query =
@@ -1021,11 +1091,24 @@ class AppDatabase extends _$AppDatabase {
   /// Persist a full reorder: [orderedTrackIds] is the new order.
   Future<void> reorderPlaylist(int playlistId, List<int> orderedTrackIds) {
     return transaction(() async {
-      for (var i = 0; i < orderedTrackIds.length; i++) {
+      final listed = orderedTrackIds.toSet();
+      final members =
+          await (select(playlistTracks)
+                ..where((pt) => pt.playlistId.equals(playlistId))
+                ..orderBy([(pt) => OrderingTerm.asc(pt.position)]))
+              .get();
+      // Tracks removed from the library are members the user can't see. Put
+      // them last instead of on positions that are now taken.
+      final order = [
+        ...orderedTrackIds,
+        for (final member in members)
+          if (!listed.contains(member.trackId)) member.trackId,
+      ];
+      for (var i = 0; i < order.length; i++) {
         await (update(playlistTracks)..where(
               (pt) =>
                   pt.playlistId.equals(playlistId) &
-                  pt.trackId.equals(orderedTrackIds[i]),
+                  pt.trackId.equals(order[i]),
             ))
             .write(PlaylistTracksCompanion(position: Value(i)));
       }

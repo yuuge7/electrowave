@@ -30,14 +30,15 @@ SystemMediaControls::SystemMediaControls(HWND window, flutter::BinaryMessenger* 
         updater.MusicProperties().Title(to_hstring(Text(*data, "title")));
         updater.MusicProperties().Artist(to_hstring(Text(*data, "artist")));
         updater.MusicProperties().AlbumTitle(to_hstring(Text(*data, "album")));
+        // An escaped file:// URI from Dart; no networking or artwork downloads.
+        // Artwork that cannot be shown must not cost the title or the state.
         const auto cover = Text(*data, "cover");
+        updater.Thumbnail(nullptr);
         if (!cover.empty()) {
-          // A local file URI; no networking or artwork downloads.
-          auto path = to_hstring(cover);
-          std::wstring uri = L"file:///" + std::wstring(path);
-          for (auto& character : uri) if (character == L'\\') character = L'/';
-          updater.Thumbnail(Windows::Storage::Streams::RandomAccessStreamReference::CreateFromUri(Windows::Foundation::Uri(uri)));
-        } else { updater.Thumbnail(nullptr); }
+          try {
+            updater.Thumbnail(Windows::Storage::Streams::RandomAccessStreamReference::CreateFromUri(Windows::Foundation::Uri(to_hstring(cover))));
+          } catch (const hresult_error&) {}
+        }
         updater.Update();
         const auto playing = data->find(EncodableValue("playing"));
         const bool is_playing = playing != data->end() && std::get_if<bool>(&playing->second) && std::get<bool>(playing->second);

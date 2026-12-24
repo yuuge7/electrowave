@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart' as sql;
 import 'package:drift/drift.dart';
 import '../../../core/app_paths.dart';
+import '../../../core/file_paths.dart';
 import '../../../core/local_log.dart';
 import '../../../core/database/app_database.dart' as db;
 import '../../../main.dart';
@@ -116,17 +117,19 @@ class BackupService {
     }
   }
 
+  /// False when cancelled, or when it failed; [lastError] tells which.
   Future<bool> exportDatabase() async {
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: 'Save complete backup',
-      fileName:
-          'electrowave-backup-${DateTime.now().toIso8601String().substring(0, 10)}.ewbackup',
-      type: FileType.custom,
-      allowedExtensions: ['ewbackup'],
-    );
-    if (path == null) return false;
+    lastError = null;
     try {
-      await exportTo(path);
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save complete backup',
+        fileName:
+            'electrowave-backup-${DateTime.now().toIso8601String().substring(0, 10)}.ewbackup',
+        type: FileType.custom,
+        allowedExtensions: ['ewbackup'],
+      );
+      if (path == null) return false;
+      await exportTo(withExtension(path, '.ewbackup'));
       return true;
     } catch (e, st) {
       lastError = '$e';
@@ -178,6 +181,10 @@ class BackupService {
           final rows = raw.select(
             'SELECT id, cover_art_path FROM tracks WHERE cover_art_path IS NOT NULL',
           );
+          // Tracks of one album share one image. Storing it per track made
+          // backups of ordinary libraries too large to import again.
+          final stored = <String, String>{};
+          raw.execute('BEGIN');
           for (final row in rows) {
             final original = File(row['cover_art_path'] as String);
             // Older libraries may still reference the legacy covers directory.
@@ -186,14 +193,19 @@ class BackupService {
             );
             final file = await original.exists() ? original : migrated;
             if (!await file.exists()) continue;
-            final name = 'covers/track_${row['id']}${p.extension(file.path)}';
-            final bytes = await file.readAsBytes();
-            archive.addFile(ArchiveFile(name, bytes.length, bytes));
+            var name = stored[file.path];
+            if (name == null) {
+              name = 'covers/track_${row['id']}${p.extension(file.path)}';
+              final bytes = await file.readAsBytes();
+              archive.addFile(ArchiveFile(name, bytes.length, bytes));
+              stored[file.path] = name;
+            }
             raw.execute('UPDATE tracks SET cover_art_path = ? WHERE id = ?', [
               name,
               row['id'],
             ]);
           }
+          raw.execute('COMMIT');
         }
         final manifest = utf8.encode(
           jsonEncode({
@@ -344,12 +356,23 @@ class BackupService {
     validateDatabase(p.join(pending.path, databaseFileName));
     final current = File(p.join(dir.path, databaseFileName));
     if (await current.exists()) {
-      await exportTo(
-        p.join(
-          dir.path,
-          'before_import_${DateTime.now().toUtc().millisecondsSinceEpoch}.ewbackup',
-        ),
+      final recovery = p.join(
+        dir.path,
+        'before_import_${DateTime.now().toUtc().millisecondsSinceEpoch}',
       );
+      try {
+        await exportTo('$recovery.ewbackup');
+      } catch (e, st) {
+        // A damaged library is the very reason to restore a backup, and it
+        // can't be exported. Keep its raw files instead.
+        LocalLog.write(e, st);
+        for (final suffix in ['', '-wal', '-shm']) {
+          final file = File('${current.path}$suffix');
+          if (await file.exists()) {
+            await file.copy('$recovery.sqlite$suffix');
+          }
+        }
+      }
     }
     final rollback = Directory(p.join(dir.path, 'import-rollback'));
     await rollback.create(recursive: true);
@@ -370,10 +393,20 @@ class BackupService {
         present.add(name);
       }
     }
-    await File(p.join(rollback.path, 'journal.json')).writeAsString(
-      jsonEncode({'names': names, 'present': present, 'committed': false}),
-      flush: true,
-    );
+    Future<void> writeJournal({required bool committed}) async {
+      final temp = File(p.join(rollback.path, 'journal.json.tmp'));
+      await temp.writeAsString(
+        jsonEncode({
+          'names': names,
+          'present': present,
+          'committed': committed,
+        }),
+        flush: true,
+      );
+      await temp.rename(p.join(rollback.path, 'journal.json'));
+    }
+
+    await writeJournal(committed: false);
     try {
       for (final name in present) {
         final path = p.join(dir.path, name);
@@ -399,17 +432,19 @@ class BackupService {
         final version =
             raw.select('PRAGMA user_version').single.values.first as int;
         if (version >= 2) {
+          raw.execute('BEGIN');
           for (final row in raw.select(
             'SELECT id,cover_art_path FROM tracks WHERE cover_art_path IS NOT NULL',
           )) {
             final path = row['cover_art_path'] as String;
             if (path.startsWith('covers/') && !path.contains('..')) {
               raw.execute('UPDATE tracks SET cover_art_path=? WHERE id=?', [
-                p.join(dir.path, path),
+                p.joinAll([dir.path, ...path.split('/')]),
                 row['id'],
               ]);
             }
           }
+          raw.execute('COMMIT');
         }
       } finally {
         raw.close();
@@ -417,10 +452,7 @@ class BackupService {
       await File(
         p.join(dir.path, 'import_success.flag'),
       ).writeAsString('1', flush: true);
-      await File(p.join(rollback.path, 'journal.json')).writeAsString(
-        jsonEncode({'names': names, 'present': present, 'committed': true}),
-        flush: true,
-      );
+      await writeJournal(committed: true);
     } catch (_) {
       await _recoverRollback(dir);
       rethrow;
@@ -446,11 +478,25 @@ class BackupService {
     final rollback = Directory(p.join(dir.path, 'import-rollback'));
     final journal = File(p.join(rollback.path, 'journal.json'));
     if (!await journal.exists()) return;
-    final data =
-        jsonDecode(await journal.readAsString()) as Map<String, dynamic>;
-    if (data['committed'] != true) {
-      final present = (data['present'] as List).cast<String>();
-      for (final name in (data['names'] as List).cast<String>()) {
+    final bool committed;
+    final List<String> present, names;
+    try {
+      final data =
+          jsonDecode(await journal.readAsString()) as Map<String, dynamic>;
+      committed = data['committed'] == true;
+      present = (data['present'] as List).cast<String>();
+      names = (data['names'] as List).cast<String>();
+    } catch (e, st) {
+      // Cut off mid-write. Set it aside rather than fail every later start;
+      // whatever was moved in there stays available.
+      LocalLog.write(e, st);
+      await rollback.rename(
+        '${rollback.path}-${DateTime.now().toUtc().millisecondsSinceEpoch}',
+      );
+      return;
+    }
+    if (!committed) {
+      for (final name in names) {
         final old = p.join(rollback.path, name),
             target = p.join(dir.path, name);
         final saved =
@@ -519,17 +565,26 @@ class BackupService {
     db.AppDatabase database,
   ) async {
     final candidates = <String, List<File>>{};
-    await for (final entry in Directory(
-      newRootPath,
-    ).list(recursive: true, followLinks: false)) {
-      if (entry is File &&
-          kAudioExtensions.contains(p.extension(entry.path).toLowerCase())) {
+    await for (final entry in filesBelow(
+      p.normalize(newRootPath),
+      onError: LocalLog.write,
+    )) {
+      if (kAudioExtensions.contains(p.extension(entry.path).toLowerCase())) {
         final key = entry.path.split(RegExp(r'[/\\]')).last.toLowerCase();
         candidates.putIfAbsent(key, () => []).add(entry);
       }
     }
+    Future<bool> sameDuration(File file, db.Track track) async {
+      final path = file.path;
+      final tags = await Isolate.run(() => parseTags(path, withImage: false));
+      return tags.durationMs > 0 &&
+          (tags.durationMs - track.durationMs).abs() <= 1500;
+    }
+
     var updated = 0;
-    for (final track in await database.select(database.tracks).get()) {
+    final tracks = await database.select(database.tracks).get();
+    final known = {for (final track in tracks) pathKey(track.filePath)};
+    for (final track in tracks) {
       if (await File(track.filePath).exists()) continue;
       var matches =
           candidates[track.filePath
@@ -538,21 +593,31 @@ class BackupService {
               .toLowerCase()] ??
           <File>[];
       if (matches.isEmpty) continue;
-      final suffix = track.filePath
+      final parts = track.filePath
           .replaceAll('\\', '/')
           .split('/')
-          .reversed
-          .take(3)
-          .toList()
-          .reversed
-          .join('/')
-          .toLowerCase();
-      final bySuffix = matches
-          .where(
-            (f) => f.path.replaceAll('\\', '/').toLowerCase().endsWith(suffix),
-          )
+          .where((part) => part.isNotEmpty)
           .toList();
-      if (bySuffix.isNotEmpty) matches = bySuffix;
+      final suffix = parts.length < 3
+          ? null
+          : '/${parts.sublist(parts.length - 3).join('/')}'.toLowerCase();
+      final bySuffix = [
+        if (suffix != null)
+          for (final f in matches)
+            if (f.path.replaceAll('\\', '/').toLowerCase().endsWith(suffix)) f,
+      ];
+      if (bySuffix.isNotEmpty) {
+        matches = bySuffix;
+      } else if (matches.length == 1) {
+        // Only the file name agrees, and "01.mp3" exists on every album.
+        final file = matches.single;
+        final sameSize =
+            track.fileSize != null && await file.length() == track.fileSize;
+        if (!sameSize &&
+            !(track.durationMs > 0 && await sameDuration(file, track))) {
+          continue;
+        }
+      }
       if (matches.length > 1 && track.fileSize != null) {
         final sized = <File>[];
         for (final f in matches) {
@@ -563,13 +628,7 @@ class BackupService {
       if (matches.length > 1 && track.durationMs > 0) {
         final timed = <File>[];
         for (final file in matches) {
-          final path = file.path;
-          final tags = await Isolate.run(
-            () => parseTags(path, withImage: false),
-          );
-          if ((tags.durationMs - track.durationMs).abs() <= 1500) {
-            timed.add(file);
-          }
+          if (await sameDuration(file, track)) timed.add(file);
         }
         matches = timed;
       }
@@ -577,12 +636,7 @@ class BackupService {
         continue; // Ambiguity must never silently relink.
       }
       final path = matches.single.path;
-      if (await (database.select(
-            database.tracks,
-          )..where((t) => t.filePath.equals(path))).getSingleOrNull() !=
-          null) {
-        continue;
-      }
+      if (!known.add(pathKey(path))) continue;
       await (database.update(
         database.tracks,
       )..where((t) => t.id.equals(track.id))).write(

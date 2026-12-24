@@ -2,23 +2,33 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/local_log.dart';
 import '../../../main.dart';
 import '../../../shared/theme/app_theme.dart';
+import '../../library/providers/scan_provider.dart';
 import '../../player/providers/player_provider.dart';
 import '../../player/providers/queue_provider.dart';
 import '../providers/settings_provider.dart';
-import '../providers/wrapped_stats_provider.dart';
+
+import '../../playlists/providers/playlists_provider.dart';
 import '../services/backup_service.dart';
 import '../services/settings_persistence.dart';
 import 'equalizer_dialog.dart';
 import 'removed_tracks_dialog.dart';
 import 'desktop_settings.dart';
+import 'update_settings.dart';
 
 class SettingsView extends ConsumerWidget {
   const SettingsView({super.key});
 
   void _handleExport(BuildContext context, WidgetRef ref) async {
-    final success = await ref.read(backupServiceProvider).exportDatabase();
+    final service = ref.read(backupServiceProvider);
+    final success = await service.exportDatabase();
+    if (context.mounted && !success && service.lastError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Backup was not saved. ${service.lastError}')),
+      );
+    }
     if (context.mounted && success) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -114,9 +124,24 @@ class SettingsView extends ConsumerWidget {
       );
 
       final database = ref.read(databaseProvider);
-      final count = await ref
-          .read(backupServiceProvider)
-          .relocateLibrary(selectedDirectory, database);
+      final int count;
+      try {
+        count = await ref
+            .read(backupServiceProvider)
+            .relocateLibrary(selectedDirectory, database);
+      } catch (e, st) {
+        LocalLog.write(e, st);
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text(
+                'Could not repair the links. Check that the folder can be read and try again.',
+              ),
+            ),
+          );
+        }
+        return;
+      }
 
       if (context.mounted) {
         showDialog(
@@ -161,7 +186,8 @@ class SettingsView extends ConsumerWidget {
           style: TextStyle(color: colors.textPrimary),
         ),
         content: Text(
-          'Wipe entire database? Files remain safe.',
+          'Removes all tracks, playlists and statistics, and stops watching '
+          'your library folders. Your music files are not touched.',
           style: TextStyle(color: colors.textSecondary),
         ),
         actions: [
@@ -171,20 +197,35 @@ class SettingsView extends ConsumerWidget {
           ),
           TextButton(
             onPressed: () async {
-              final database = ref.read(databaseProvider);
-              final player = ref.read(playerProvider);
+              final messenger = ScaffoldMessenger.of(context);
+              try {
+                final database = ref.read(databaseProvider);
+                final scanner = ref.read(scanProvider.notifier);
+                final player = ref.read(playerProvider);
+                final current = ref.read(currentTrackProvider.notifier);
+                final queue = ref.read(queueProvider.notifier);
+                final playlist = ref.read(selectedPlaylistIdProvider.notifier);
 
-              await player.stop();
-              ref.read(currentTrackProvider.notifier).setTrack(null);
-              ref.read(queueProvider.notifier).reset();
-
-              await database.delete(database.listeningSessions).go();
-              await database.delete(database.playbackHistory).go();
-              await database.delete(database.playlistTracks).go();
-              await database.delete(database.playlists).go();
-              await database.delete(database.tracks).go();
-
-              ref.invalidate(wrappedStatsProvider);
+                // Folders first, or the next scan brings everything back.
+                await ref
+                    .read(settingsControllerProvider.notifier)
+                    .updatePreferences(
+                      (s) => s.copyWith(libraryFolders: const []),
+                    );
+                await scanner.stop();
+                await player.stop();
+                current.setTrack(null);
+                queue.reset();
+                playlist.select(null);
+                await database.clearLibrary();
+              } catch (e, st) {
+                LocalLog.write(e, st);
+                messenger.showSnackBar(
+                  const SnackBar(
+                    content: Text('Could not clear the library. Try again.'),
+                  ),
+                );
+              }
               if (context.mounted) Navigator.pop(context);
             },
             child: const Text(
@@ -220,7 +261,6 @@ class SettingsView extends ConsumerWidget {
           TextButton(
             onPressed: () async {
               await ref.read(databaseProvider).clearPlayHistory();
-              ref.invalidate(wrappedStatsProvider);
               if (context.mounted) Navigator.pop(context);
             },
             child: const Text(
@@ -634,6 +674,8 @@ class SettingsView extends ConsumerWidget {
               _ => 'Version…',
             }, style: TextStyle(color: colors.textFaint)),
           ),
+          const SizedBox(height: 8),
+          const UpdateSettings(),
         ],
       ),
     );

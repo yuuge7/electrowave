@@ -68,7 +68,7 @@ void main() {
               );
         }
       }
-      final tracks = await database.watchLibrary().first;
+      var tracks = await database.watchLibrary().first;
       expect(tracks.length, greaterThanOrEqualTo(3));
       await database.recordPlay(tracks.first.id);
       await database.saveListenedMs(
@@ -135,6 +135,8 @@ void main() {
             !container.read(scanProvider).running,
         'Session and library finish loading',
       );
+      // The startup scan replaced the titles above with the files' own.
+      tracks = await database.watchLibrary().first;
       final player = container.read(playerProvider);
       expect(player.state.playing, false);
       await capture('native-startup');

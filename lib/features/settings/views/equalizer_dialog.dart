@@ -4,6 +4,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/file_paths.dart';
+import '../../../core/local_log.dart';
 import '../../../shared/theme/app_theme.dart';
 import '../providers/settings_provider.dart';
 import '../services/settings_persistence.dart';
@@ -64,14 +66,19 @@ class EqualizerDialog extends ConsumerWidget {
                 children: [
                   TextButton.icon(
                     onPressed: () async {
-                      final text = TextEditingController();
+                      // The field is still on screen while the dialog closes,
+                      // so it holds its own text instead of a controller that
+                      // would be disposed under it.
+                      var text = '';
                       final name = await showDialog<String>(
                         context: context,
                         builder: (context) => AlertDialog(
                           title: const Text('Save EQ preset'),
                           content: TextField(
-                            controller: text,
                             autofocus: true,
+                            onChanged: (value) => text = value,
+                            onSubmitted: (value) =>
+                                Navigator.pop(context, value.trim()),
                             decoration: const InputDecoration(
                               labelText: 'Preset name',
                             ),
@@ -83,13 +90,12 @@ class EqualizerDialog extends ConsumerWidget {
                             ),
                             FilledButton(
                               onPressed: () =>
-                                  Navigator.pop(context, text.text.trim()),
+                                  Navigator.pop(context, text.trim()),
                               child: const Text('Save'),
                             ),
                           ],
                         ),
                       );
-                      text.dispose();
                       if (name != null && name.isNotEmpty) {
                         await controller.saveEqPreset(name);
                       }
@@ -99,19 +105,30 @@ class EqualizerDialog extends ConsumerWidget {
                   ),
                   TextButton.icon(
                     onPressed: () async {
-                      final path = await FilePicker.platform.saveFile(
-                        fileName: 'electrowave-eq.json',
-                        type: FileType.custom,
-                        allowedExtensions: ['json'],
-                      );
-                      if (path != null) {
-                        await File(path).writeAsString(
+                      final messenger = ScaffoldMessenger.of(context);
+                      try {
+                        final path = await FilePicker.platform.saveFile(
+                          fileName: 'electrowave-eq.json',
+                          type: FileType.custom,
+                          allowedExtensions: ['json'],
+                        );
+                        if (path == null) return;
+                        await File(withExtension(path, '.json')).writeAsString(
                           jsonEncode({
                             'format': 'electrowave-eq',
                             'version': 1,
                             'presets': settings.eqUserPresets,
                           }),
                           flush: true,
+                        );
+                      } catch (e, st) {
+                        LocalLog.write(e, st);
+                        messenger.showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                              'Could not export the presets. Choose another folder and try again.',
+                            ),
+                          ),
                         );
                       }
                     },

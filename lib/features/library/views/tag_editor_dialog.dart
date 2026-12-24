@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/database/app_database.dart' as db;
+import '../../../core/local_log.dart';
 import '../../../shared/theme/app_theme.dart';
 import '../services/tag_writer.dart';
 
@@ -76,7 +77,10 @@ class _TagEditorDialogState extends ConsumerState<TagEditorDialog> {
         style: TextStyle(color: colors.textPrimary),
         keyboardType: numeric ? TextInputType.number : TextInputType.text,
         inputFormatters: numeric
-            ? [FilteringTextInputFormatter.digitsOnly]
+            ? [
+                FilteringTextInputFormatter.digitsOnly,
+                LengthLimitingTextInputFormatter(4),
+              ]
             : null,
         decoration: InputDecoration(
           labelText: label,
@@ -92,43 +96,64 @@ class _TagEditorDialogState extends ConsumerState<TagEditorDialog> {
     );
   }
 
-  /// Empty means "clear this tag" for text fields the file may not have; an
-  /// unchanged field is simply written back as it was.
+  /// Only changed fields are written. The library shows placeholders such as
+  /// "Unknown Artist" and only the first of several genres, and none of that
+  /// belongs in the file. An emptied field clears the tag, except for the three
+  /// the library can't be without.
   Future<void> _save() async {
-    setState(() => _saving = true);
-
-    int? parsed(TextEditingController controller) {
+    String? changed(TextEditingController controller, String? before) {
       final text = controller.text.trim();
-      if (text.isEmpty) return null;
-      return int.tryParse(text);
+      return text == (before ?? '') ? null : text;
     }
 
+    String? required(TextEditingController controller, String before) {
+      final text = changed(controller, before);
+      return text == null || text.isEmpty ? null : text;
+    }
+
+    int? number(TextEditingController controller, int? before) {
+      final text = controller.text.trim();
+      final value = text.isEmpty ? 0 : int.tryParse(text);
+      return value == (before ?? 0) ? null : value;
+    }
+
+    final track = widget.track;
     final edit = TagEdit(
-      albumArtist: _albumArtist.text.trim() == (widget.track.albumArtist ?? '')
-          ? null
-          : _albumArtist.text.trim(),
       coverImagePath: _cover,
-      title: _title.text.trim().isEmpty
-          ? widget.track.title
-          : _title.text.trim(),
-      artist: _artist.text.trim().isEmpty
-          ? widget.track.artist
-          : _artist.text.trim(),
-      album: _album.text.trim().isEmpty
-          ? widget.track.album
-          : _album.text.trim(),
-      genre: _genre.text.trim(),
-      trackNumber: parsed(_trackNumber),
-      discNumber: parsed(_discNumber),
-      year: parsed(_year),
+      title: required(_title, track.title),
+      artist: required(_artist, track.artist),
+      album: required(_album, track.album),
+      albumArtist: changed(_albumArtist, track.albumArtist),
+      genre: changed(_genre, track.genre),
+      trackNumber: number(_trackNumber, track.trackNumber),
+      discNumber: number(_discNumber, track.discNumber),
+      year: number(_year, track.year),
     );
+    if (edit.isEmpty) {
+      Navigator.pop(context);
+      return;
+    }
 
-    final error = await ref.read(tagWriterProvider).apply(widget.track, edit);
+    setState(() => _saving = true);
+    final messenger = ScaffoldMessenger.of(context);
+    String? error;
+    try {
+      error = await ref.read(tagWriterProvider).apply(track, edit);
+    } catch (e, st) {
+      LocalLog.write(e, st);
+      if (mounted) setState(() => _saving = false);
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Could not save the tags. Try again.'),
+          backgroundColor: Colors.orangeAccent,
+        ),
+      );
+      return;
+    }
 
-    if (!mounted) return;
-    Navigator.pop(context);
+    if (mounted) Navigator.pop(context);
     if (error != null) {
-      ScaffoldMessenger.of(context).showSnackBar(
+      messenger.showSnackBar(
         SnackBar(content: Text(error), backgroundColor: Colors.orangeAccent),
       );
     }

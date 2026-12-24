@@ -53,7 +53,7 @@ $icon = Escape-Xml (Join-Path $repo 'windows/runner/resources/app_icon.ico')
 $source = @"
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Electrowave" Manufacturer="Electrowave contributors" Version="$appVersion" UpgradeCode="A77430BD-64C4-4A83-87B8-494702F39125" Scope="perUser" InstallerVersion="500">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Electrowave is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Electrowave is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Icon Id="AppIcon" SourceFile="$icon" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />

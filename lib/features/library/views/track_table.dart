@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -30,7 +32,14 @@ class TrackTable extends ConsumerStatefulWidget {
 
 class _TrackTableState extends ConsumerState<TrackTable> {
   final Set<int> _selected = {};
-  int _anchor = 0;
+
+  /// Ends of the last range, by id: a filter or a new sort order moves rows, and
+  /// Enter must still play the one that is highlighted. The anchor stays put
+  /// while Shift extends the range, the cursor moves.
+  int? _anchorId, _cursorId;
+
+  int _indexOf(int? id) =>
+      id == null ? -1 : widget.tracks.indexWhere((t) => t.id == id);
   final _focus = FocusNode(debugLabel: 'Track list');
   final _scroll = ScrollController();
   bool? _clickShift, _clickControl;
@@ -47,27 +56,31 @@ class _TrackTableState extends ConsumerState<TrackTable> {
   void _select(int index) {
     final keyboard = HardwareKeyboard.instance;
     setState(() {
+      final id = widget.tracks[index].id;
       if (_clickShift ?? keyboard.isShiftPressed) {
-        final start = _anchor < index ? _anchor : index,
-            end = _anchor > index ? _anchor : index;
-        for (
-          var i = start.clamp(0, widget.tracks.length - 1);
-          i <= end && i < widget.tracks.length;
-          i++
-        ) {
-          _selected.add(widget.tracks[i].id);
+        Iterable<int> range(int from, int to) => widget.tracks
+            .getRange(min(from, to), max(from, to) + 1)
+            .map((t) => t.id);
+        var anchor = _indexOf(_anchorId);
+        if (anchor < 0) {
+          anchor = index;
+          _anchorId = id;
         }
+        final cursor = _indexOf(_cursorId);
+        // Going back towards the anchor gives up what was added on the way out.
+        if (cursor >= 0) _selected.removeAll(range(anchor, cursor));
+        _selected.addAll(range(anchor, index));
       } else if (_clickControl ??
           (keyboard.isControlPressed || keyboard.isMetaPressed)) {
-        final id = widget.tracks[index].id;
         if (!_selected.add(id)) _selected.remove(id);
-        _anchor = index;
+        _anchorId = id;
       } else {
         _selected
           ..clear()
-          ..add(widget.tracks[index].id);
-        _anchor = index;
+          ..add(id);
+        _anchorId = id;
       }
+      _cursorId = id;
       _clickShift = null;
       _clickControl = null;
     });
@@ -115,7 +128,14 @@ class _TrackTableState extends ConsumerState<TrackTable> {
         return Focus(
           focusNode: _focus,
           onKeyEvent: (_, event) {
-            if (event is! KeyDownEvent) return KeyEventResult.ignored;
+            if (event is KeyUpEvent) return KeyEventResult.ignored;
+            final arrow =
+                event.logicalKey == LogicalKeyboardKey.arrowUp ||
+                event.logicalKey == LogicalKeyboardKey.arrowDown;
+            // Holding a key repeats movement, not playback or deletion.
+            if (event is KeyRepeatEvent && !arrow) {
+              return KeyEventResult.ignored;
+            }
             if (HardwareKeyboard.instance.isControlPressed &&
                 event.logicalKey == LogicalKeyboardKey.keyA) {
               setState(() => _selected.addAll(widget.tracks.map((t) => t.id)));
@@ -123,23 +143,26 @@ class _TrackTableState extends ConsumerState<TrackTable> {
             }
             if (event.logicalKey == LogicalKeyboardKey.enter &&
                 widget.tracks.isNotEmpty) {
+              var index = _indexOf(_cursorId);
+              if (index < 0) {
+                index = widget.tracks.indexWhere(
+                  (t) => _selected.contains(t.id),
+                );
+              }
               ref
                   .read(playbackControllerProvider)
-                  .playFromContext(
-                    widget.tracks,
-                    _anchor.clamp(0, widget.tracks.length - 1),
-                  );
+                  .playFromContext(widget.tracks, max(index, 0));
               return KeyEventResult.handled;
             }
-            if (!HardwareKeyboard.instance.isControlPressed &&
-                (event.logicalKey == LogicalKeyboardKey.arrowUp ||
-                    event.logicalKey == LogicalKeyboardKey.arrowDown)) {
-              final index =
-                  (_anchor +
-                          (event.logicalKey == LogicalKeyboardKey.arrowDown
-                              ? 1
-                              : -1))
-                      .clamp(0, widget.tracks.length - 1);
+            if (!HardwareKeyboard.instance.isControlPressed && arrow) {
+              final cursor = _indexOf(_cursorId);
+              final index = cursor < 0
+                  ? 0
+                  : (cursor +
+                            (event.logicalKey == LogicalKeyboardKey.arrowDown
+                                ? 1
+                                : -1))
+                        .clamp(0, widget.tracks.length - 1);
               _select(index);
               if (_scroll.hasClients) {
                 _scroll.jumpTo(
@@ -191,11 +214,9 @@ class _TrackTableState extends ConsumerState<TrackTable> {
                             label: const Text('Playlist'),
                           ),
                           TextButton.icon(
-                            onPressed: () {
-                              for (final t in chosen) {
-                                ref.read(queueProvider.notifier).addToQueue(t);
-                              }
-                            },
+                            onPressed: () => ref
+                                .read(queueProvider.notifier)
+                                .addAllToQueue(chosen),
                             icon: const Icon(Icons.queue_music),
                             label: const Text('Queue'),
                           ),
@@ -296,7 +317,9 @@ class _TrackTableState extends ConsumerState<TrackTable> {
                                   ..clear()
                                   ..add(track.id),
                               );
+                              _anchorId = track.id;
                             }
+                            _cursorId = track.id;
                             showTrackActions(
                               context,
                               ref,

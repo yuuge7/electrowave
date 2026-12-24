@@ -5,6 +5,9 @@ on:
     branches: [ "testing" ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   # --- LINUX TEST BUILD ---
   build-linux:
@@ -12,6 +15,8 @@ jobs:
     steps:
       - name: Clone the repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # 1. Setup the cache for APT packages
       - name: Cache APT Packages
@@ -69,11 +74,12 @@ jobs:
           Name=Electrowave
           GenericName=Media Player
           Comment=Play local music files
-          Exec=/opt/electrowave/electrowave
+          Exec=/opt/electrowave/electrowave %F
           Icon=io.github.yuuge7.electrowave
           Terminal=false
           Type=Application
           Categories=AudioVideo;Audio;Player;
+          MimeType=audio/mpeg;audio/flac;audio/mp4;audio/ogg;audio/opus;audio/x-wav;audio/aac;audio/x-aiff;audio/x-ms-wma;audio/x-ape;audio/x-wavpack;audio/x-matroska;
           StartupWMClass=io.github.yuuge7.electrowave
           EOF
           
@@ -81,6 +87,7 @@ jobs:
           Package: electrowave
           Version: ${APP_VERSION}
           Architecture: amd64
+          Depends: libgtk-3-0t64 | libgtk-3-0, libmpv2 | libmpv1, libayatana-appindicator3-1
           Maintainer: yuuge7
           Description: A beautiful local media player.
           EOF
@@ -169,6 +176,8 @@ jobs:
     steps:
       - name: Clone the repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2

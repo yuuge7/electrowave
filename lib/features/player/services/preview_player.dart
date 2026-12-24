@@ -6,7 +6,7 @@ import 'package:media_kit/media_kit.dart';
 
 import '../../../core/database/app_database.dart' as db;
 import '../../settings/services/settings_persistence.dart';
-import 'audio_engine.dart' show buildFilterChain;
+import 'audio_engine.dart';
 
 /// A second, short-lived player for auditioning songs — the playlist track
 /// picker uses it so trying a song out never touches the real player.
@@ -20,7 +20,7 @@ import 'audio_engine.dart' show buildFilterChain;
 /// preview. Music that was playing before the first preview resumes on
 /// [stop] or [dispose].
 class PreviewPlayer extends ChangeNotifier {
-  PreviewPlayer(this._main, {this.settings}) {
+  PreviewPlayer(this._main, {this.settings, this.volume}) {
     _subscriptions.add(
       _main.stream.playing.listen((playing) {
         if (playing && _playing) unawaited(_player?.pause());
@@ -32,6 +32,12 @@ class PreviewPlayer extends ChangeNotifier {
 
   /// EQ and ReplayGain, so a song sounds the way it will in the playlist.
   final AppSettings? settings;
+
+  /// The volume the user set. The main player's own level can be mid-fade.
+  final double Function()? volume;
+
+  AudioEngine? _engine;
+  int _request = 0;
 
   Player? _player;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
@@ -81,34 +87,29 @@ class PreviewPlayer extends ChangeNotifier {
       }),
     );
 
-    unawaited(_applySettings(player));
-    return player;
-  }
-
-  Future<void> _applySettings(Player player) async {
-    final settings = this.settings;
-    final native = player.platform;
-    if (settings == null || native is! NativePlayer) return;
-    try {
-      final chain = buildFilterChain(settings: settings, stretchFilter: null);
-      if (chain.isNotEmpty) await native.setProperty('af', chain);
-      await native.setProperty('replaygain', switch (settings.replayGain) {
-        ReplayGainMode.off => 'no',
-        ReplayGainMode.track => 'track',
-        ReplayGainMode.album => 'album',
-      });
-    } catch (e) {
-      // A preview without EQ beats no preview.
-      debugPrint('Preview: audio settings not applied: $e');
+    final engine = _engine = AudioEngine(player);
+    if (settings case final settings?) {
+      unawaited(
+        engine.applyAudioSettings(settings).catchError((Object e) {
+          // A preview without EQ beats no preview.
+          debugPrint('Preview: audio settings not applied: $e');
+        }),
+      );
     }
+    return player;
   }
 
   /// Starts [track] from the top, replacing whatever was being previewed.
   Future<void> play(db.Track track) async {
     if (_disposed) return;
+    // Every await below can be overtaken by another song or by the dialog
+    // closing; a player created after that would never be stopped.
+    final request = ++_request;
+    bool stale() => _disposed || request != _request;
     if (_main.state.playing) {
       _resumeMain = true;
       await _main.pause();
+      if (stale()) return;
     }
 
     _track = track;
@@ -118,12 +119,16 @@ class PreviewPlayer extends ChangeNotifier {
     final player = this.player;
     if (!File(track.filePath).existsSync()) {
       await player.stop();
+      if (stale()) return;
       _error = 'File not found';
       _notify();
       return;
     }
 
-    await player.setVolume(_main.state.volume);
+    await player.setVolume(volume?.call() ?? _main.state.volume);
+    if (stale()) return;
+    await _engine?.setTrackGain(track.replayGainDb);
+    if (stale()) return;
     await player.open(Media(track.filePath));
   }
 
@@ -140,6 +145,7 @@ class PreviewPlayer extends ChangeNotifier {
     if (_main.state.playing) {
       _resumeMain = true;
       await _main.pause();
+      if (_disposed) return;
     }
     if (player.state.completed) {
       await play(current);
@@ -152,6 +158,7 @@ class PreviewPlayer extends ChangeNotifier {
 
   /// Ends the preview and gives the main player back its music.
   Future<void> stop() async {
+    _request++;
     _track = null;
     _error = null;
     _notify();
@@ -177,6 +184,7 @@ class PreviewPlayer extends ChangeNotifier {
     }
     final player = _player;
     _player = null;
+    _engine?.dispose();
     // Silence the preview before the main player comes back in.
     unawaited(() async {
       if (player != null) {

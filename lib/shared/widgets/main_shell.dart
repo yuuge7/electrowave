@@ -5,6 +5,8 @@ import '../../features/library/providers/scan_provider.dart';
 import '../../features/library/services/file_exchange.dart';
 import '../../features/player/views/now_playing_view.dart';
 import '../../features/settings/providers/settings_provider.dart';
+import '../../features/settings/providers/update_provider.dart';
+import '../../features/settings/views/update_settings.dart';
 import '../../features/settings/services/backup_service.dart';
 import '../../core/local_log.dart';
 import 'dart:async';
@@ -139,8 +141,7 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
     // extra checkpoints; flush() is a no-op when nothing changed.
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: () async {
-        await session.flush();
-        await _window.save();
+        await _saveEverything();
         return AppExitResponse.exit;
       },
       onInactive: () => unawaited(session.flush()),
@@ -149,8 +150,28 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
     );
   }
 
+  /// Last writes before the process ends. One that fails or hangs must neither
+  /// stop the others nor keep the app open.
+  Future<void> _saveEverything() async {
+    final listening = ref.read(scrobblingServiceProvider);
+    final session = ref.read(sessionControllerProvider);
+    final settings = ref.read(settingsPersistenceProvider);
+    await Future.wait([
+      for (final save in [
+        listening,
+        session.flush,
+        settings.flush,
+        _window.save,
+      ])
+        Future.sync(save)
+            .timeout(const Duration(seconds: 3))
+            .catchError((Object e, StackTrace st) => LocalLog.write(e, st)),
+    ]);
+  }
+
   Future<void> _importFiles(List<String> paths) async {
     final music = <String>[];
+    final failed = <String>[];
     for (final path in paths) {
       if (path.toLowerCase().endsWith('.m3u') ||
           path.toLowerCase().endsWith('.m3u8')) {
@@ -158,11 +179,18 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
           await FileExchange(ref.read(databaseProvider)).importPlaylist(path);
         } catch (e, st) {
           LocalLog.write(e, st);
+          failed.add(path.split(RegExp(r'[/\\]')).last);
         }
       } else {
         music.add(path);
       }
     }
+    if (failed.isNotEmpty && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not import ${failed.join(', ')}.')),
+      );
+    }
+    if (!mounted) return;
     if (music.isNotEmpty) {
       await ref.read(scanProvider.notifier).importPaths(music);
     }
@@ -179,6 +207,29 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
     } finally {
       _changingMini = false;
     }
+  }
+
+  /// Says once per version that there is a new one; the dot on Settings stays.
+  void _announceUpdate(UpdateState update) {
+    final version = update.version;
+    if (version == null || _mini) return;
+    final name = '$version';
+    if (ref.read(settingsControllerProvider).announcedUpdate == name) return;
+    unawaited(
+      ref
+          .read(settingsControllerProvider.notifier)
+          .updatePreferences((s) => s.copyWith(announcedUpdate: name)),
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 12),
+        content: Text('Electrowave $name is available.'),
+        action: SnackBarAction(
+          label: 'View release',
+          onPressed: () => openReleasePage(context, version),
+        ),
+      ),
+    );
   }
 
   void _shortcuts() {
@@ -263,7 +314,7 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
       case 'next':
         playbackController.playNextTrack();
       case 'quit':
-        await ref.read(sessionControllerProvider).flush();
+        await _saveEverything();
         await SingleInstanceService.dispose();
         await trayManager.destroy();
         await windowManager.destroy();
@@ -277,6 +328,20 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
     if (focusedContext == null) return false;
     return focusedContext.findAncestorStateOfType<EditableTextState>() != null;
   }
+
+  /// Whether the focused control reacts to Space itself. Hardware key handlers
+  /// run in addition to the focused widget, not instead of it, so without this
+  /// Space on a focused button would press it and toggle playback.
+  bool _focusHandlesSpace() {
+    final focused = FocusManager.instance.primaryFocus?.context;
+    return focused != null &&
+        Actions.maybeFind<ActivateIntent>(focused) != null;
+  }
+
+  bool _focusIsSlider() =>
+      FocusManager.instance.primaryFocus?.context
+          ?.findAncestorWidgetOfExactType<Slider>() !=
+      null;
 
   bool _handleHardwareKeys(KeyEvent event) {
     if (event is KeyDownEvent) {
@@ -315,13 +380,13 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
             (event.logicalKey == LogicalKeyboardKey.arrowUp ||
                 event.logicalKey == LogicalKeyboardKey.arrowDown)) {
           playbackController.setVolume(
-            (player.state.volume +
-                    (event.logicalKey == LogicalKeyboardKey.arrowUp ? 5 : -5))
-                .clamp(0, 100),
+            ref.read(playerVolumeProvider) +
+                (event.logicalKey == LogicalKeyboardKey.arrowUp ? 5 : -5),
           );
           return true;
         }
         if (!ctrl &&
+            !_focusIsSlider() &&
             (event.logicalKey == LogicalKeyboardKey.arrowLeft ||
                 event.logicalKey == LogicalKeyboardKey.arrowRight)) {
           final target =
@@ -352,7 +417,8 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
         playbackController.playPreviousTrack();
         return true;
       } else if (event.logicalKey == LogicalKeyboardKey.space &&
-          !_isTypingInTextField()) {
+          !_isTypingInTextField() &&
+          !_focusHandlesSpace()) {
         playbackController.togglePlayback();
         return true;
       } else if (ctrl &&
@@ -373,7 +439,8 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
   @override
   Widget build(BuildContext context) {
     ref.watch(scrobblingServiceProvider);
-    ref.watch(scanProvider);
+    // Kept alive, not watched: its progress changes with every scanned file.
+    ref.listen(scanProvider, (_, _) {});
     ref.watch(systemMediaProvider);
     ref.listen(settingsControllerProvider, (previous, next) {
       if (previous?.backupFolder != next.backupFolder &&
@@ -386,6 +453,10 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
         );
       }
     });
+    ref.listen(updateControllerProvider, (_, next) => _announceUpdate(next));
+    final updateAvailable = ref.watch(
+      updateControllerProvider.select((s) => s.version != null),
+    );
     final selectedIndex = ref.watch(navIndexProvider);
 
     final colors = context.colors;
@@ -506,22 +577,25 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
                                             const SizedBox(height: 8),
                                           ],
                                         ),
-                                  destinations: const [
-                                    NavigationRailDestination(
+                                  destinations: [
+                                    const NavigationRailDestination(
                                       icon: Icon(Icons.library_music),
                                       label: Text('Library'),
                                     ),
-                                    NavigationRailDestination(
+                                    const NavigationRailDestination(
                                       icon: Icon(Icons.featured_play_list),
                                       label: Text('Playlists'),
                                     ),
-                                    NavigationRailDestination(
+                                    const NavigationRailDestination(
                                       icon: Icon(Icons.bar_chart),
                                       label: Text('Stats'),
                                     ),
                                     NavigationRailDestination(
-                                      icon: Icon(Icons.settings),
-                                      label: Text('Settings'),
+                                      icon: Badge(
+                                        isLabelVisible: updateAvailable,
+                                        child: const Icon(Icons.settings),
+                                      ),
+                                      label: const Text('Settings'),
                                     ),
                                   ],
                                 ),

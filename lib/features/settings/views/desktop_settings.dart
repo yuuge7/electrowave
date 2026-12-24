@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:media_kit/media_kit.dart';
 import '../../../core/app_paths.dart';
+import '../../../core/file_paths.dart';
 import '../../../core/local_log.dart';
 import '../../../main.dart';
 import '../../library/providers/scan_provider.dart';
@@ -13,9 +14,12 @@ import '../../player/providers/player_provider.dart';
 import '../providers/settings_provider.dart';
 import '../services/backup_service.dart';
 
-Future<void> openLocalFolder(String path) async {
+/// Shows a folder in the file manager, or a web page in the browser.
+Future<void> openExternally(String path) async {
   if (Platform.isWindows) {
-    await Process.run('explorer.exe', [path]);
+    // By full path: a bare name is looked up in the current folder too.
+    final windows = Platform.environment['SystemRoot'] ?? r'C:\Windows';
+    await Process.run('$windows\\explorer.exe', [path]);
   } else if (Platform.isMacOS) {
     await Process.run('open', [path]);
   } else {
@@ -178,7 +182,7 @@ class DesktopSettings extends ConsumerWidget {
               : IconButton(
                   tooltip: 'Disable automatic backups',
                   onPressed: () => controller.updatePreferences(
-                    settings.copyWith(clearBackupFolder: true),
+                    (s) => s.copyWith(clearBackupFolder: true),
                   ),
                   icon: const Icon(Icons.close),
                 ),
@@ -187,9 +191,13 @@ class DesktopSettings extends ConsumerWidget {
               dialogTitle: 'Choose automatic backup folder',
             );
             if (path == null) return;
-            final next = settings.copyWith(backupFolder: path);
-            await controller.updatePreferences(next);
-            await ref.read(backupServiceProvider).automaticBackup(next);
+            await controller.updatePreferences(
+              (s) => s.copyWith(backupFolder: path),
+            );
+            if (!context.mounted) return;
+            await ref
+                .read(backupServiceProvider)
+                .automaticBackup(ref.read(settingsControllerProvider));
             if (context.mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
@@ -233,7 +241,9 @@ class DesktopSettings extends ConsumerWidget {
               allowedExtensions: ['csv'],
             );
             if (path != null) {
-              await FileExchange(ref.read(databaseProvider)).exportStats(path);
+              await FileExchange(
+                ref.read(databaseProvider),
+              ).exportStats(withExtension(path, '.csv'));
               if (context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('Stats exported.')),
@@ -250,7 +260,7 @@ class DesktopSettings extends ConsumerWidget {
           ),
           onTap: () => _run(
             context,
-            () async => openLocalFolder((await appDataDirectory()).path),
+            () async => openExternally((await appDataDirectory()).path),
           ),
         ),
         ListTile(
@@ -261,7 +271,7 @@ class DesktopSettings extends ConsumerWidget {
           ),
           onTap: () => _run(
             context,
-            () async => openLocalFolder((await LocalLog.directory()).path),
+            () async => openExternally((await LocalLog.directory()).path),
           ),
         ),
       ],
@@ -356,6 +366,7 @@ class _LoudnessScanDialogState extends ConsumerState<LoudnessScanDialog> {
     _scanner = scanner;
     try {
       final tracks = await ref.read(databaseProvider).watchLibrary().first;
+      if (!mounted) return;
       final saved = await scanner.scan(tracks, (done, total) {
         if (mounted) {
           setState(() {

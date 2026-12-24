@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
 import '../../../core/database/app_database.dart';
@@ -35,7 +36,6 @@ class _BulkTagEditorState extends ConsumerState<BulkTagEditor> {
   }
 
   Future<void> _save() async {
-    setState(() => _saving = true);
     String? text(String key) =>
         _fields[key]!.text.trim().isEmpty ? null : _fields[key]!.text.trim();
     final edit = TagEdit(
@@ -48,10 +48,18 @@ class _BulkTagEditorState extends ConsumerState<BulkTagEditor> {
       discNumber: int.tryParse(text('Disc') ?? ''),
       coverImagePath: _cover,
     );
+    if (edit.isEmpty) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() => _saving = true);
+    // Clicking outside the dialog closes it; the remaining tracks still have to
+    // be saved then, so nothing in the loop may depend on this widget.
+    final writer = ref.read(tagWriterProvider);
     var warnings = 0;
     try {
       for (final track in widget.tracks) {
-        if (await ref.read(tagWriterProvider).apply(track, edit) != null) {
+        if (await writer.apply(track, edit) != null) {
           warnings++;
         }
       }
@@ -98,6 +106,12 @@ class _BulkTagEditorState extends ConsumerState<BulkTagEditor> {
                 padding: const EdgeInsets.only(top: 12),
                 child: TextField(
                   controller: entry.value,
+                  inputFormatters: {'Year', 'Disc'}.contains(entry.key)
+                      ? [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(4),
+                        ]
+                      : null,
                   decoration: InputDecoration(labelText: entry.key),
                 ),
               ),

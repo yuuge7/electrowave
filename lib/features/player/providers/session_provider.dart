@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:drift/drift.dart' show BooleanExpressionOperators;
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
 
 import '../../../core/database/app_database.dart' as db;
+import '../../../core/local_log.dart';
 import '../../../core/session/session_snapshot.dart';
 import '../../../core/session/session_store.dart';
 import '../../../main.dart';
@@ -53,6 +55,10 @@ class SessionController {
   /// empty startup state can never overwrite it.
   bool _saveEnabled = false;
 
+  /// Set when the previous session exists but couldn't be brought back. It
+  /// stays on disk for the next launch until something new is played.
+  bool _restoreFailed = false;
+
   SessionSnapshot? _lastSaved;
   int _lastSavedPositionMs = 0;
 
@@ -69,33 +75,38 @@ class SessionController {
       if (snapshot != null) {
         await _apply(snapshot);
       }
-    } catch (e) {
-      debugPrint('Session restore failed: $e');
-    } finally {
       _saveEnabled = true;
+    } catch (e, st) {
+      LocalLog.write('Session restore failed: $e', st);
+      _restoreFailed = true;
     }
   }
 
   Future<void> _apply(SessionSnapshot snapshot) async {
     final database = ref.read(databaseProvider);
 
-    // Resolve every stored ID in one query. Tracks the user deleted in the
-    // meantime simply drop out of the restored lists.
+    // Tracks the user deleted in the meantime simply drop out of the restored
+    // lists. SQLite limits the variables of one query, and a context can be
+    // the whole library.
     final ids = <int>{
       ...snapshot.contextTrackIds,
       ...snapshot.manualQueueTrackIds,
       if (snapshot.currentTrackId != null) snapshot.currentTrackId!,
-    };
+    }.toList();
 
     final Map<int, db.Track> byId = {};
-    if (ids.isNotEmpty) {
+    for (var start = 0; start < ids.length; start += 10000) {
+      final chunk = ids.sublist(start, min(start + 10000, ids.length));
       final rows = await (database.select(
         database.tracks,
-      )..where((t) => t.id.isIn(ids) & t.isDeleted.equals(false))).get();
+      )..where((t) => t.id.isIn(chunk) & t.isDeleted.equals(false))).get();
       for (final track in rows) {
         byId[track.id] = track;
       }
     }
+
+    // Music started while the session was loading wins.
+    if (ref.read(currentTrackProvider) != null) return;
 
     final context = [
       for (final id in snapshot.contextTrackIds)
@@ -142,7 +153,7 @@ class SessionController {
     }
 
     final player = ref.read(playerProvider);
-    await player.setVolume(snapshot.volume.clamp(0.0, 100.0));
+    await ref.read(playerVolumeProvider.notifier).set(snapshot.volume);
 
     final track = snapshot.currentTrackId == null
         ? null
@@ -241,7 +252,7 @@ class SessionController {
 
     // Pausing is a good moment to persist the exact position.
     _subscriptions.add(player.stream.playing.listen((_) => _scheduleSave()));
-    _subscriptions.add(player.stream.volume.listen((_) => _scheduleSave()));
+    ref.listen(playerVolumeProvider, (_, _) => _scheduleSave());
   }
 
   SessionSnapshot _currentSnapshot() {
@@ -252,7 +263,7 @@ class SessionController {
     return SessionSnapshot(
       currentTrackId: track?.id,
       positionMs: track == null ? 0 : player.state.position.inMilliseconds,
-      volume: player.state.volume,
+      volume: ref.read(playerVolumeProvider),
       shuffle: ref.read(shuffleProvider),
       repeatMode: _serializeRepeatMode(ref.read(repeatModeProvider)),
       contextTrackIds: [for (final t in queue.context) t.id],
@@ -266,6 +277,10 @@ class SessionController {
   }
 
   void _scheduleSave() {
+    if (_restoreFailed && ref.read(currentTrackProvider) != null) {
+      _restoreFailed = false;
+      _saveEnabled = true;
+    }
     if (!_saveEnabled) return;
     _saveTimer?.cancel();
     _saveTimer = Timer(_saveDebounce, () => unawaited(_write()));

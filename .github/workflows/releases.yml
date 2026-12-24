@@ -5,16 +5,34 @@ on:
     branches: [ "main" ]
   workflow_dispatch:
 
+# Build steps run third-party code; only the publishing job may write.
 permissions:
-  contents: write 
+  contents: read
 
 jobs:
   # --- LINUX PRODUCTION BUILD ---
   build-linux:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Clone the repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Installers, the app's About page and its update check all read the
+      # version from the build, so it has to be the one this run is tagged with.
+      - name: Set the release version
+        id: version
+        shell: bash
+        run: |
+          BASE=$(sed -n 's/^version: *\([0-9]*\.[0-9]*\)\..*/\1/p' pubspec.yaml)
+          test -n "$BASE"
+          VERSION="$BASE.$GITHUB_RUN_NUMBER"
+          sed -i "s/^version:.*/version: $VERSION+$GITHUB_RUN_NUMBER/" pubspec.yaml
+          grep -q "^version: $VERSION+$GITHUB_RUN_NUMBER$" pubspec.yaml
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       # 1. Setup the cache for APT packages to skip the 20-minute download
       - name: Cache APT Packages
@@ -74,11 +92,12 @@ jobs:
           Name=Electrowave
           GenericName=Media Player
           Comment=Play local music files
-          Exec=/opt/electrowave/electrowave
+          Exec=/opt/electrowave/electrowave %F
           Icon=io.github.yuuge7.electrowave
           Terminal=false
           Type=Application
           Categories=AudioVideo;Audio;Player;
+          MimeType=audio/mpeg;audio/flac;audio/mp4;audio/ogg;audio/opus;audio/x-wav;audio/aac;audio/x-aiff;audio/x-ms-wma;audio/x-ape;audio/x-wavpack;audio/x-matroska;
           StartupWMClass=io.github.yuuge7.electrowave
           EOF
           
@@ -86,6 +105,7 @@ jobs:
           Package: electrowave
           Version: ${APP_VERSION}
           Architecture: amd64
+          Depends: libgtk-3-0t64 | libgtk-3-0, libmpv2 | libmpv1, libayatana-appindicator3-1
           Maintainer: yuuge7
           Description: A beautiful local media player.
           EOF
@@ -174,6 +194,19 @@ jobs:
     steps:
       - name: Clone the repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Installers, the app's About page and its update check all read the
+      # version from the build, so it has to be the one this run is tagged with.
+      - name: Set the release version
+        shell: bash
+        run: |
+          BASE=$(sed -n 's/^version: *\([0-9]*\.[0-9]*\)\..*/\1/p' pubspec.yaml)
+          test -n "$BASE"
+          VERSION="$BASE.$GITHUB_RUN_NUMBER"
+          sed -i "s/^version:.*/version: $VERSION+$GITHUB_RUN_NUMBER/" pubspec.yaml
+          grep -q "^version: $VERSION+$GITHUB_RUN_NUMBER$" pubspec.yaml
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -213,6 +246,8 @@ jobs:
   publish-release:
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Linux Installers
         uses: actions/download-artifact@v4
@@ -229,8 +264,12 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Electrowave Update v1.0.${{ github.run_number }}
+          tag_name: v${{ needs.build-linux.outputs.version }}
+          name: Electrowave Update v${{ needs.build-linux.outputs.version }}
           draft: false
           prerelease: false
-          files: final_assets/*
+          fail_on_unmatched_files: true
+          # The Windows artifact keeps the installer's folder.
+          files: |
+            final_assets/*.*
+            final_assets/build/installer/electrowave-setup.msi

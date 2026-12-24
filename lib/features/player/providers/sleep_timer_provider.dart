@@ -38,7 +38,6 @@ final sleepTimerProvider =
 class SleepTimerNotifier extends Notifier<SleepTimerState?> {
   Timer? _ticker;
   StreamSubscription<Duration>? _positionSub;
-  double _baseVolume = 100;
   bool _fading = false;
   bool _fired = false;
 
@@ -47,14 +46,17 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
 
   @override
   SleepTimerState? build() {
-    ref.onDispose(_teardown);
+    ref.onDispose(() {
+      // Nothing left to fade once the player goes away with the container.
+      _fading = false;
+      _teardown();
+    });
     return null;
   }
 
   void startDuration(Duration duration) {
     _teardown();
     _fired = false;
-    _baseVolume = ref.read(playerProvider).state.volume;
     state = SleepTimerState(
       endOfTrack: false,
       endAt: DateTime.now().add(duration),
@@ -67,7 +69,7 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
     _teardown();
     _fired = false;
     final player = ref.read(playerProvider);
-    _baseVolume = player.state.volume;
+
     state = const SleepTimerState(endOfTrack: true);
     // Fade over the last seconds of the track.
     _positionSub = player.stream.position.listen((position) {
@@ -136,13 +138,13 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
       0.0,
       1.0,
     );
-    unawaited(ref.read(playerProvider).setVolume(_baseVolume * fraction));
+    unawaited(ref.read(playerVolumeProvider.notifier).setSleepFade(fraction));
   }
 
   void _clearFade() {
     if (!_fading) return;
     _fading = false;
-    unawaited(ref.read(playerProvider).setVolume(_baseVolume));
+    unawaited(ref.read(playerVolumeProvider.notifier).setSleepFade(1));
   }
 
   void _teardown() {

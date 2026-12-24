@@ -1,4 +1,6 @@
 import '../../../core/app_paths.dart';
+import '../../../core/local_log.dart';
+import 'container_tags.dart';
 import 'extra_tags.dart';
 import 'dart:io';
 import 'dart:isolate';
@@ -11,7 +13,8 @@ import 'package:path/path.dart' as p;
 import '../../../core/database/app_database.dart' as db;
 import '../../../main.dart';
 
-/// Edited tag values. A null field means "leave this tag alone".
+/// Edited tag values. A null field means "leave this tag alone"; an empty text
+/// or a zero number removes the tag.
 class TagEdit {
   const TagEdit({
     this.albumArtist,
@@ -36,80 +39,154 @@ class TagEdit {
   final int? trackNumber;
   final int? discNumber;
   final int? year;
+
+  bool get isEmpty =>
+      albumArtist == null &&
+      rating == null &&
+      coverImagePath == null &&
+      title == null &&
+      artist == null &&
+      album == null &&
+      genre == null &&
+      trackNumber == null &&
+      discNumber == null &&
+      year == null;
 }
 
 /// Runs in a worker isolate: writing tags rewrites the file header and can
 /// block for a noticeable moment on large files.
-void writeTags(String path, TagEdit edit) {
-  final current = readAllMetadata(File(path), getImage: false);
+///
+/// Returns false when the format has no place for some of the edited fields;
+/// the others are written regardless.
+bool writeTags(String path, TagEdit edit) {
+  final file = File(path);
+  final current = readAllMetadata(file, getImage: false);
+  final image = edit.coverImagePath == null
+      ? null
+      : File(edit.coverImagePath!).readAsBytesSync();
+  final mime = edit.coverImagePath?.toLowerCase().endsWith('.png') == true
+      ? 'image/png'
+      : 'image/jpeg';
+  String number(int value, [int? total]) => value == 0
+      ? ''
+      : total == null
+      ? '$value'
+      : '$value/$total';
+
   if (current is Mp3Metadata) {
-    final image = edit.coverImagePath == null
-        ? null
-        : File(edit.coverImagePath!).readAsBytesSync();
+    final reader = file.openSync();
+    final List<int> start;
+    try {
+      start = reader.readSync(3);
+    } finally {
+      reader.closeSync();
+    }
+    // A new ID3v2 tag hides an ID3v1 one, so take over what that one says.
+    final v1Only = !(start.length == 3 && String.fromCharCodes(start) == 'ID3');
     writeId3Tags(
       path,
       textFrames: {
-        if (edit.title != null) 'TIT2': edit.title!,
-        if (edit.artist != null) 'TPE1': edit.artist!,
-        if (edit.album != null) 'TALB': edit.album!,
-        if (edit.albumArtist != null) 'TPE2': edit.albumArtist!,
-        if (edit.genre != null) 'TCON': edit.genre!,
-        if (edit.trackNumber != null) 'TRCK': '${edit.trackNumber}',
-        if (edit.discNumber != null) 'TPOS': '${edit.discNumber}',
-        if (edit.year != null) 'TDRC': '${edit.year}',
+        if (v1Only) ...{
+          'TIT2': current.songName ?? '',
+          'TPE1': current.leadPerformer ?? '',
+          'TALB': current.album ?? '',
+          'TCON': current.genres.firstOrNull ?? '',
+          'TRCK': number(current.trackNumber ?? 0),
+          'TDRC': number(current.year ?? 0),
+        },
+        'TIT2': ?edit.title,
+        'TPE1': ?edit.artist,
+        'TALB': ?edit.album,
+        'TPE2': ?edit.albumArtist,
+        'TCON': ?edit.genre,
+        if (edit.trackNumber case final n?)
+          'TRCK': number(n, current.trackTotal),
+        if (edit.discNumber case final n?) 'TPOS': number(n, current.totalDics),
+        if (edit.year case final n?) 'TDRC': number(n),
       },
       rating: edit.rating,
       artwork: image,
-      mime: edit.coverImagePath?.toLowerCase().endsWith('.png') == true
-          ? 'image/png'
-          : 'image/jpeg',
+      mime: mime,
     );
-    return;
+    return true;
   }
-  updateMetadata(File(path), (metadata) {
-    if (edit.albumArtist != null || edit.rating != null) {
-      switch (metadata) {
-        case VorbisMetadata m:
-          if (edit.albumArtist != null) {
-            m.unknowns['ALBUMARTIST'] = edit.albumArtist!;
-          }
-          if (edit.rating != null) {
-            m.unknowns['RATING'] = '${edit.rating! * 20}';
-          }
-        case ApeMetadata m:
-          if (edit.albumArtist != null) m.albumArtist = edit.albumArtist;
-          if (edit.rating != null) {
-            throw UnsupportedError(
-              'Rating tags are not supported for this format',
-            );
-          }
-        default:
-          throw UnsupportedError(
-            'Album artist and rating tags are not supported for this format',
-          );
-      }
+  if (current is Mp4Metadata) {
+    writeMp4Tags(
+      path,
+      text: {
+        '©nam': ?edit.title,
+        '©ART': ?edit.artist,
+        '©alb': ?edit.album,
+        'aART': ?edit.albumArtist,
+        '©gen': ?edit.genre,
+        if (edit.year case final n?) '©day': number(n),
+      },
+      numbers: {'trkn': ?edit.trackNumber, 'disk': ?edit.discNumber},
+      artwork: image,
+      mime: mime,
+    );
+    return edit.rating == null;
+  }
+  if (current is VorbisMetadata) {
+    // Other Vorbis containers (Ogg, Opus) never get here, see TagWriter.
+    writeFlacTags(
+      path,
+      comments: {
+        'TITLE': ?edit.title,
+        'ARTIST': ?edit.artist,
+        'ALBUM': ?edit.album,
+        if (edit.albumArtist case final name?) ...{
+          'ALBUMARTIST': name,
+          'ALBUM ARTIST': '',
+          'ALBUM_ARTIST': '',
+        },
+        'GENRE': ?edit.genre,
+        if (edit.trackNumber case final n?) 'TRACKNUMBER': number(n),
+        if (edit.discNumber case final n?) 'DISCNUMBER': number(n),
+        if (edit.year case final n?) ...{'DATE': number(n), 'YEAR': ''},
+        if (edit.rating case final n?) 'RATING': '${n * 20}',
+      },
+      artwork: image,
+      mime: mime,
+    );
+    return true;
+  }
+
+  final isWav = current is RiffMetadata;
+  if (isWav) ensureWavInfo(path);
+  updateMetadata(file, (metadata) {
+    if (metadata is ApeMetadata && edit.albumArtist != null) {
+      metadata.albumArtist = _orNull(edit.albumArtist);
     }
-    if (edit.coverImagePath != null) {
-      final file = File(edit.coverImagePath!);
-      metadata.setPictures([
-        Picture(
-          file.readAsBytesSync(),
-          p.extension(file.path).toLowerCase() == '.png'
-              ? 'image/png'
-              : 'image/jpeg',
-          PictureType.coverFront,
-        ),
-      ]);
+    if (image != null && !isWav) {
+      metadata.setPictures([Picture(image, mime, PictureType.coverFront)]);
     }
-    if (edit.title != null) metadata.setTitle(edit.title);
-    if (edit.artist != null) metadata.setArtist(edit.artist);
-    if (edit.album != null) metadata.setAlbum(edit.album);
-    if (edit.genre != null) metadata.setGenres([edit.genre!]);
-    if (edit.trackNumber != null) metadata.setTrackNumber(edit.trackNumber);
-    if (edit.discNumber != null) metadata.setCD(edit.discNumber, null);
-    if (edit.year != null) metadata.setYear(DateTime(edit.year!));
+    if (edit.title != null) metadata.setTitle(_orNull(edit.title));
+    if (edit.artist != null) metadata.setArtist(_orNull(edit.artist));
+    if (edit.album != null) metadata.setAlbum(_orNull(edit.album));
+    if (edit.genre != null) {
+      metadata.setGenres([if (edit.genre!.isNotEmpty) edit.genre!]);
+    }
+    if (edit.trackNumber case final n?) {
+      metadata.setTrackNumber(n == 0 ? null : n);
+    }
+    if (edit.discNumber case final n?) {
+      metadata.setCD(
+        n == 0 ? null : n,
+        metadata is ApeMetadata ? metadata.discTotal : null,
+      );
+    }
+    if (edit.year case final n?) metadata.setYear(n == 0 ? null : DateTime(n));
   });
+  return edit.rating == null &&
+      (!isWav ||
+          (edit.albumArtist == null &&
+              edit.discNumber == null &&
+              image == null));
 }
+
+String? _orNull(String? text) => text == null || text.isEmpty ? null : text;
+int? _positive(int? number) => number == null || number <= 0 ? null : number;
 
 /// Applies tag edits to the audio file and the library row.
 ///
@@ -139,10 +216,9 @@ class TagWriter {
       libraryCover = target.path;
     }
 
-    // The writers cover mp3, mp4/m4a, flac and wav. An .ogg goes down none of
-    // those branches and writeMetadata returns without touching the file or
-    // throwing, so it has to be caught here — otherwise the edit would look
-    // like it stuck and be undone by the next rescan.
+    // There is a writer for these containers only. Say so up front: otherwise
+    // the edit would look like it stuck and be undone by a later rescan.
+    final extension = p.extension(track.filePath).toLowerCase();
     if (!{
       '.mp3',
       '.flac',
@@ -150,24 +226,32 @@ class TagWriter {
       '.mp4',
       '.wav',
       '.ape',
-    }.contains(p.extension(track.filePath).toLowerCase())) {
+    }.contains(extension)) {
       fileError =
-          'Library updated, but Ogg files cannot have their tags '
-          'rewritten — a rescan will restore the file\'s own tags.';
+          'Library updated, but ${extension.replaceFirst('.', '').toUpperCase()} '
+          'files cannot have their tags rewritten — if the file changes, a '
+          'rescan will restore its own tags.';
     } else {
       try {
         final path = track.filePath;
-        await Isolate.run(() {
+        final complete = await Isolate.run(() {
           final temp = File('$path.ewtag');
           try {
             File(path).copySync(temp.path);
-            writeTags(temp.path, edit);
+            final complete = writeTags(temp.path, edit);
             temp.renameSync(path);
+            return complete;
           } finally {
             if (temp.existsSync()) temp.deleteSync();
           }
         });
-      } catch (e) {
+        if (!complete) {
+          fileError =
+              'Tags saved. This file format has no place for some of the '
+              'fields, so those were only saved in the library.';
+        }
+      } catch (e, st) {
+        LocalLog.write(e, st);
         fileError =
             'Library updated, but the file tags could not be written '
             '(${e.runtimeType})';
@@ -179,23 +263,29 @@ class TagWriter {
       title: edit.title == null ? const Value.absent() : Value(edit.title!),
       artist: edit.artist == null ? const Value.absent() : Value(edit.artist!),
       album: edit.album == null ? const Value.absent() : Value(edit.album!),
-      genre: edit.genre == null ? const Value.absent() : Value(edit.genre),
+      genre: edit.genre == null
+          ? const Value.absent()
+          : Value(_orNull(edit.genre)),
       trackNumber: edit.trackNumber == null
           ? const Value.absent()
-          : Value(edit.trackNumber),
+          : Value(_positive(edit.trackNumber)),
       discNumber: edit.discNumber == null
           ? const Value.absent()
-          : Value(edit.discNumber),
-      year: edit.year == null ? const Value.absent() : Value(edit.year),
+          : Value(_positive(edit.discNumber)),
+      year: edit.year == null
+          ? const Value.absent()
+          : Value(_positive(edit.year)),
     );
 
+    final stat = await File(track.filePath).stat();
+    final exists = stat.type != FileSystemEntityType.notFound;
     await (database.update(
       database.tracks,
     )..where((t) => t.id.equals(track.id))).write(
       db.TracksCompanion(
         albumArtist: edit.albumArtist == null
             ? const Value.absent()
-            : Value(edit.albumArtist),
+            : Value(_orNull(edit.albumArtist)),
         rating: edit.rating == null
             ? const Value.absent()
             : Value(edit.rating!.clamp(0, 5)),
@@ -204,12 +294,9 @@ class TagWriter {
             : Value(libraryCover),
         // Avoid a watcher immediately overwriting a deliberate library-only edit.
         modifiedMs: Value(
-          await File(track.filePath).exists()
-              ? (await File(
-                  track.filePath,
-                ).stat()).modified.millisecondsSinceEpoch
-              : track.modifiedMs,
+          exists ? stat.modified.millisecondsSinceEpoch : track.modifiedMs,
         ),
+        fileSize: Value(exists ? stat.size : track.fileSize),
       ),
     );
 

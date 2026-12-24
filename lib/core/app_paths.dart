@@ -26,22 +26,39 @@ Future<Directory> appDataDirectory() async {
       p.join(Platform.environment['APPDATA']!, 'Electrowave'),
     );
   } else if (Platform.isLinux) {
-    final root =
-        Platform.environment['XDG_DATA_HOME'] ??
-        p.join(Platform.environment['HOME']!, '.local', 'share');
-    directory = Directory(p.join(root, 'electrowave'));
+    directory = Directory(p.join(linuxDataHome(), 'electrowave'));
   } else {
     directory = await getApplicationSupportDirectory();
   }
   await directory.create(recursive: true);
   if (!portable) {
-    await migrateLegacyData(
-      await getApplicationDocumentsDirectory(),
-      directory,
-    );
+    Directory? documents;
+    try {
+      documents = await getApplicationDocumentsDirectory();
+    } catch (_) {
+      // Linux without xdg-user-dirs has no documents folder, so there is no
+      // legacy data to move either. That must not stop the app from starting.
+    }
+    if (documents != null) await migrateLegacyData(documents, directory);
   }
   _dataDirectory = directory;
   return directory;
+}
+
+/// `XDG_DATA_HOME`, which the spec says to ignore when empty or relative.
+String linuxDataHome([Map<String, String>? environment]) {
+  final env = environment ?? Platform.environment;
+  final configured = env['XDG_DATA_HOME'];
+  if (configured != null && p.isAbsolute(configured)) return configured;
+  return p.join(env['HOME'] ?? '/', '.local', 'share');
+}
+
+/// Copies under a temporary name first, so a copy cut short by a crash is
+/// never mistaken for a finished one.
+Future<void> _copyOnce(File source, String destination) async {
+  if (await File(destination).exists()) return;
+  final temp = await source.copy('$destination.migrating');
+  await temp.rename(destination);
 }
 
 /// Copy first and retain the original for recovery. Mark complete only after
@@ -50,23 +67,38 @@ Future<void> migrateLegacyData(Directory documents, Directory target) async {
   final marker = File(p.join(target.path, '.migrated'));
   if (await marker.exists()) return;
   final legacy = Directory(p.join(documents.path, 'Electrowave'));
+  // SQLite may already have run on a database that landed last time; adding
+  // the old write-ahead log to it afterwards would corrupt it. The database
+  // file therefore goes last, after its sidecars.
+  int databaseLast(File a, File b) {
+    int rank(File f) => f.path.endsWith('.sqlite') ? 1 : 0;
+    return rank(a) - rank(b);
+  }
+
   if (await legacy.exists()) {
-    await for (final entry in legacy.list(followLinks: false)) {
-      if (entry is! File) continue;
+    final files = [
+      await for (final entry in legacy.list(followLinks: false))
+        if (entry is File) entry,
+    ]..sort(databaseLast);
+    final hasDatabase = await File(
+      p.join(target.path, databaseFileName),
+    ).exists();
+    for (final file in files) {
       final name = p
-          .basename(entry.path)
+          .basename(file.path)
           .replaceFirst('local_player_db.sqlite', databaseFileName);
-      final destination = File(p.join(target.path, name));
-      if (!await destination.exists()) await entry.copy(destination.path);
+      if (hasDatabase && name.startsWith(databaseFileName)) continue;
+      await _copyOnce(file, p.join(target.path, name));
     }
   }
   final oldDatabase = File(p.join(documents.path, 'local_player_db.sqlite'));
   final database = File(p.join(target.path, databaseFileName));
   if (!await database.exists() && await oldDatabase.exists()) {
-    await oldDatabase.copy(database.path);
-    for (final suffix in ['-wal', '-shm']) {
-      final sidecar = File('${oldDatabase.path}$suffix');
-      if (await sidecar.exists()) await sidecar.copy('${database.path}$suffix');
+    for (final suffix in ['-wal', '-shm', '']) {
+      final file = File('${oldDatabase.path}$suffix');
+      if (await file.exists()) {
+        await _copyOnce(file, '${database.path}$suffix');
+      }
     }
   }
   final oldCovers = Directory(p.join(documents.path, '.local_player_covers'));
@@ -75,8 +107,7 @@ Future<void> migrateLegacyData(Directory documents, Directory target) async {
     await covers.create(recursive: true);
     await for (final entry in oldCovers.list(followLinks: false)) {
       if (entry is File) {
-        final destination = File(p.join(covers.path, p.basename(entry.path)));
-        if (!await destination.exists()) await entry.copy(destination.path);
+        await _copyOnce(entry, p.join(covers.path, p.basename(entry.path)));
       }
     }
   }

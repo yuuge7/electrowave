@@ -1,12 +1,33 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:drift/drift.dart';
+import 'package:path/path.dart' as p;
 import '../../../core/database/app_database.dart';
+
+/// Full path of a program on PATH. Windows itself also looks in the current
+/// folder, and before PATH: opening a song from a downloads folder could then
+/// run whatever `ffmpeg.exe` lies next to it.
+String? findOnPath(String name, {Map<String, String>? environment}) {
+  final path = (environment ?? Platform.environment)['PATH'] ?? '';
+  for (final entry in path.split(Platform.isWindows ? ';' : ':')) {
+    final folder = entry.replaceAll('"', '').trim();
+    if (!p.isAbsolute(folder)) continue;
+    final file = p.join(folder, Platform.isWindows ? '$name.exe' : name);
+    if (FileSystemEntity.isFileSync(file) ||
+        FileSystemEntity.isLinkSync(file)) {
+      return file;
+    }
+  }
+  return null;
+}
 
 /// Uses the locally installed ffmpeg. Nothing is downloaded or uploaded.
 class LoudnessScanner {
-  LoudnessScanner(this.db, {this.executable = 'ffmpeg'});
-  final String executable;
+  LoudnessScanner(this.db, {this.executable});
+
+  /// Null looks for ffmpeg on PATH.
+  final String? executable;
   final AppDatabase db;
   bool cancelled = false;
   Process? _process;
@@ -26,12 +47,15 @@ class LoudnessScanner {
   }
 
   Future<int> scan(List<Track> tracks, void Function(int, int) progress) async {
-    cancelled = false;
+    final program = executable ?? findOnPath('ffmpeg');
+    if (program == null) {
+      throw const ProcessException('ffmpeg', [], 'not found on PATH');
+    }
     var saved = 0;
     for (var i = 0; i < tracks.length; i++) {
       if (cancelled) break;
       final track = tracks[i];
-      _process = await Process.start(executable, [
+      final process = _process = await Process.start(program, [
         '-hide_banner',
         '-nostats',
         '-i',
@@ -43,11 +67,14 @@ class LoudnessScanner {
         'null',
         '-',
       ]);
-      final stderr = _process!.stderr
-          .transform(const SystemEncoding().decoder)
+      // Cancelled while the process was starting, when there was none to kill.
+      if (cancelled) process.kill();
+      // File names in the output come in any encoding.
+      final stderr = process.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
           .join();
-      final stdout = _process!.stdout.drain<void>();
-      final exit = await _process!.exitCode;
+      final stdout = process.stdout.drain<void>();
+      final exit = await process.exitCode;
       final output = await stderr;
       await stdout;
       _process = null;

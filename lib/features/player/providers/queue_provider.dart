@@ -65,13 +65,17 @@ class QueueNotifier extends Notifier<QueueState> {
     );
   }
 
-  void addToQueue(db.Track track) {
-    state = state.copyWith(manualQueue: [...state.manualQueue, track]);
+  void addToQueue(db.Track track) => addAllToQueue([track]);
+
+  void addAllToQueue(List<db.Track> tracks) {
+    state = state.copyWith(manualQueue: [...state.manualQueue, ...tracks]);
   }
 
   /// "Play next": jumps the queue instead of joining the back of it.
-  void playNext(db.Track track) {
-    state = state.copyWith(manualQueue: [track, ...state.manualQueue]);
+  void playNext(db.Track track) => playAllNext([track]);
+
+  void playAllNext(List<db.Track> tracks) {
+    state = state.copyWith(manualQueue: [...tracks, ...state.manualQueue]);
   }
 
   /// [newIndex] is already adjusted for the removed item (ReorderableListView

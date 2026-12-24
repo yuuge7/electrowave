@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../main.dart';
 import '../providers/player_provider.dart';
 import '../../../core/database/app_database.dart' as db;
+import '../../../core/local_log.dart';
 
 /// Playback tracking: play counts for the smart lists and leaderboards, plus
 /// the measured listening time behind Stats → "Time listened".
@@ -16,7 +17,9 @@ import '../../../core/database/app_database.dart' as db;
 /// sit is never enough on its own, because `open()` is asynchronous and the
 /// position stream keeps reporting the outgoing file for a moment after the
 /// current track has already changed.
-final scrobblingServiceProvider = Provider<void>((ref) {
+///
+/// The value writes what has been heard so far; call it before the app quits.
+final scrobblingServiceProvider = Provider<Future<void> Function()>((ref) {
   final player = ref.watch(playerProvider);
   final database = ref.watch(databaseProvider);
 
@@ -78,7 +81,17 @@ final scrobblingServiceProvider = Provider<void>((ref) {
       track.id,
       startedAt: listenStartedAt,
     );
-    await database.saveListenedMs(await session, ms);
+    try {
+      await database.saveListenedMs(await session, ms);
+    } catch (e, st) {
+      LocalLog.write(e, st);
+      // Still the same track: have the next flush try again, with a new row
+      // in case creating this one is what failed.
+      if (identical(listenSession, session)) {
+        listenSession = null;
+        savedListenedMs = 0;
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -109,10 +122,14 @@ final scrobblingServiceProvider = Provider<void>((ref) {
     } else {
       final recent = recentSessions[tail.trackId];
       if (recent != null) {
-        await database.saveListenedMs(
-          await recent.id,
-          recent.ms + tail.listenedMs,
-        );
+        try {
+          await database.saveListenedMs(
+            await recent.id,
+            recent.ms + tail.listenedMs,
+          );
+        } catch (e, st) {
+          LocalLog.write(e, st);
+        }
       }
     }
     recentSessions.remove(tail.trackId);
@@ -202,4 +219,6 @@ final scrobblingServiceProvider = Provider<void>((ref) {
     pauseSubscription.cancel();
     unawaited(flushListening(trackBeingMeasured));
   });
+
+  return () => flushListening(trackBeingMeasured);
 });

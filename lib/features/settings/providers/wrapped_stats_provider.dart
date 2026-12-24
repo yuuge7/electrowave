@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:drift/drift.dart';
 import '../../../core/database/app_database.dart' show TrackListeningStat;
@@ -107,6 +109,22 @@ final totalListenedMsProvider = StreamProvider<int>((ref) {
 final wrappedStatsProvider = FutureProvider<WrappedData>((ref) async {
   final db = ref.watch(databaseProvider);
   final state = ref.watch(statsStateProvider);
+
+  // The queries below run once, so ask for a new run when plays are booked. A
+  // scan changes tracks in quick succession; those are taken together.
+  Timer? pending;
+  final updates = db
+      .tableUpdates(
+        TableUpdateQuery.onAllTables([db.playbackHistory, db.tracks]),
+      )
+      .listen((_) {
+        pending?.cancel();
+        pending = Timer(const Duration(milliseconds: 500), ref.invalidateSelf);
+      });
+  ref.onDispose(() {
+    pending?.cancel();
+    updates.cancel();
+  });
 
   DateTime? start;
   DateTime? end;

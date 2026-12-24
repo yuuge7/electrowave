@@ -105,8 +105,15 @@ class LibraryView extends ConsumerWidget {
           borderSide: BorderSide(color: colors.accent, width: 1),
         ),
       ),
-      onChanged: (value) =>
-          ref.read(searchQueryProvider.notifier).updateQuery(value),
+      onChanged: (value) {
+        // An open album or smart list isn't searched, so typing over it would
+        // seem to do nothing.
+        if (value.trim().isNotEmpty) {
+          ref.read(browseDetailProvider.notifier).close();
+          ref.read(selectedSmartListProvider.notifier).select(null);
+        }
+        ref.read(searchQueryProvider.notifier).updateQuery(value);
+      },
     );
   }
 

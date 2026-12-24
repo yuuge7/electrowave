@@ -2,7 +2,10 @@ import '../services/listening_tail.dart';
 import 'dart:async';
 import 'dart:math';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show setEquals;
 import '../../../core/local_log.dart';
+import '../../../main.dart' show databaseProvider;
+import '../../library/providers/library_provider.dart';
 import '../../settings/providers/settings_provider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit/media_kit.dart';
@@ -64,6 +67,61 @@ final currentTrackProvider = NotifierProvider<CurrentTrackNotifier, db.Track?>(
   CurrentTrackNotifier.new,
 );
 
+/// The current track with later favourite, tag and cover edits applied.
+/// [currentTrackProvider] keeps the row as it was when playback started.
+final liveCurrentTrackProvider = Provider<db.Track?>((ref) {
+  final snapshot = ref.watch(currentTrackProvider);
+  if (snapshot == null) return null;
+  return ref.watch(liveTrackProvider(snapshot.id)).value ?? snapshot;
+});
+
+/// The volume the user chose. Crossfade and the sleep timer scale what is
+/// heard without touching it, so the slider, the saved session and the media
+/// controls never pick up a half-faded value.
+class PlayerVolume extends Notifier<double> {
+  double _crossfade = 1, _sleep = 1, _beforeMute = 100;
+
+  @override
+  double build() => 100;
+
+  /// What a track at full crossfade level sounds like right now.
+  double get target => state * _sleep;
+
+  Future<void> set(double volume) async {
+    if (volume.isNaN) return;
+    state = volume.clamp(0.0, 100.0);
+    await _apply();
+  }
+
+  Future<void> toggleMute() async {
+    if (state > 0) {
+      _beforeMute = state;
+      await set(0);
+    } else {
+      await set(_beforeMute);
+    }
+  }
+
+  Future<void> setCrossfade(double factor) async {
+    if (_crossfade == factor) return;
+    _crossfade = factor;
+    await _apply();
+  }
+
+  Future<void> setSleepFade(double factor) async {
+    if (_sleep == factor) return;
+    _sleep = factor;
+    await _apply();
+  }
+
+  Future<void> _apply() =>
+      ref.read(playerProvider).setVolume(target * _crossfade);
+}
+
+final playerVolumeProvider = NotifierProvider<PlayerVolume, double>(
+  PlayerVolume.new,
+);
+
 // --- 3. PLAYBACK CONTROLLER ---
 // This safely gives our functions access to all providers without WidgetRef/Ref type errors
 
@@ -81,18 +139,20 @@ NextTrack? chooseNext(
   db.Track? current,
   bool completed = true,
   Random? random,
+  Set<int> unavailable = const {},
 }) {
+  bool playable(db.Track track) =>
+      !track.isMissing && !track.isDeleted && !unavailable.contains(track.id);
   if (repeat == PlaybackRepeatMode.one &&
       completed &&
       current != null &&
-      !current.isMissing &&
-      !current.isDeleted) {
+      playable(current)) {
     return NextTrack(current, queue);
   }
   final manual = [...queue.manualQueue];
   while (manual.isNotEmpty) {
     final track = manual.removeAt(0);
-    if (!track.isMissing && !track.isDeleted) {
+    if (playable(track)) {
       return NextTrack(
         track,
         queue.copyWith(manualQueue: manual, playingFromManualQueue: true),
@@ -101,7 +161,7 @@ NextTrack? chooseNext(
   }
   final available = <int>[
     for (var i = 0; i < queue.context.length; i++)
-      if (!queue.context[i].isMissing && !queue.context[i].isDeleted) i,
+      if (playable(queue.context[i])) i,
   ];
   if (available.isEmpty) return null;
   int? index;
@@ -141,14 +201,7 @@ class PlaybackController {
     _subscriptions.add(
       player.stream.completed.listen((done) {
         if (!done || _opening || _fading) return;
-        final timer = ref.read(sleepTimerProvider);
-        if (timer?.endOfTrack ?? false) {
-          ref.read(sleepTimerProvider.notifier).fireNow();
-          return;
-        }
-        // Native playlist transitions handle all preloaded tracks. Completion
-        // is only emitted at its end (e.g. no next playable file).
-        if (_prepared == null) playNextTrack(fromCompletion: true);
+        _onCompleted();
       }),
     );
     _subscriptions.add(
@@ -163,8 +216,20 @@ class PlaybackController {
     ref.listen(shuffleProvider, (_, _) => _scheduleSync());
     ref.listen(repeatModeProvider, (_, _) => _scheduleSync());
     ref.listen(sleepTimerProvider, (_, _) => _scheduleSync());
+    // The queue holds snapshots: a track removed from the library (or found
+    // missing) while it waits there must not play, and must be playable again
+    // after an undo. Not through a provider: Riverpod pauses streams that only
+    // providers without a listening widget use, and this is one of those.
+    _subscriptions.add(
+      ref.read(databaseProvider).watchUnavailableIds().listen((ids) {
+        if (setEquals(ids, _unavailable)) return;
+        _unavailable = ids;
+        _scheduleSync();
+      }, onError: LocalLog.write),
+    );
     ref.onDispose(() {
       _disposed = true;
+      unawaited(_seeks.close());
       for (final subscription in _subscriptions) {
         unawaited(subscription.cancel());
       }
@@ -183,8 +248,70 @@ class PlaybackController {
       _fading = false;
   int _generation = 0;
   Player? _tail;
-  double? _fadeVolume;
   Future<void> _nativePending = Future.value();
+  Set<int> _unavailable = const {};
+  final _seeks = StreamController<Duration>.broadcast();
+
+  /// Context positions already played, so "previous" retraces a shuffled
+  /// order instead of jumping to the neighbour in the unshuffled list.
+  final List<int> _history = [];
+
+  /// Positions the user jumped to, for media controls that track progress.
+  Stream<Duration> get seeks => _seeks.stream;
+
+  PlayerVolume get _volume => ref.read(playerVolumeProvider.notifier);
+
+  void _onCompleted() {
+    final timer = ref.read(sleepTimerProvider);
+    if (timer?.endOfTrack ?? false) {
+      unawaited(ref.read(sleepTimerProvider.notifier).fireNow());
+      return;
+    }
+    // Native playlist transitions handle all preloaded tracks. Completion
+    // is only emitted at its end (e.g. no next playable file).
+    if (_prepared == null) playNextTrack(fromCompletion: true);
+  }
+
+  /// Moves the queue on, remembering where it was.
+  void _advance(QueueState next) {
+    final index = ref.read(queueProvider).contextIndex;
+    if (index >= 0 && next.contextIndex != index) _remember(index);
+    ref.read(queueProvider.notifier).replace(next);
+  }
+
+  void _remember(int index) {
+    _history.add(index);
+    if (_history.length > 500) _history.removeAt(0);
+  }
+
+  /// The library's current row for [track], or null when it can't be played:
+  /// removed from the library, or its file is gone. Files that were moved and
+  /// relinked play from their new location.
+  Future<db.Track?> _playable(db.Track track) async {
+    db.Track? row = track;
+    try {
+      row = await ref.read(databaseProvider).trackById(track.id);
+    } catch (e, st) {
+      LocalLog.write(e, st);
+    }
+    if (row == null || row.isDeleted) return null;
+    return await File(row.filePath).exists() ? row : null;
+  }
+
+  /// Marking the queue snapshot avoids retry loops before a rescan.
+  void _markMissing(int id) {
+    final q = ref.read(queueProvider);
+    ref
+        .read(queueProvider.notifier)
+        .replace(
+          q.copyWith(
+            context: q.context
+                .map((t) => t.id == id ? t.copyWith(isMissing: true) : t)
+                .toList(),
+            manualQueue: q.manualQueue.where((t) => t.id != id).toList(),
+          ),
+        );
+  }
 
   // Opening and editing the native playlist must be one ordered operation.
   // media_kit serializes individual calls, but an older preload could still
@@ -203,11 +330,10 @@ class PlaybackController {
     final tail = _tail;
     _tail = null;
     if (tail != null) await tail.dispose();
-    if (_fadeVolume case final volume?) {
-      _fadeVolume = null;
-      if (!_disposed) await ref.read(playerProvider).setVolume(volume);
-    }
+    // Another crossfade may have started while the old player shut down.
+    if (_tail != null) return;
     _fading = false;
+    if (!_disposed) await _volume.setCrossfade(1);
   }
 
   Future<void> _open(
@@ -224,7 +350,7 @@ class PlaybackController {
   }
 
   Future<void> _openNow(
-    db.Track track,
+    db.Track requested,
     int generation, {
     required bool play,
     required Duration start,
@@ -233,28 +359,14 @@ class PlaybackController {
     await _stopTail();
     if (generation != _generation || _disposed) return;
     try {
-      final exists = await File(track.filePath).exists();
+      final track = await _playable(requested);
       if (generation != _generation || _disposed) return;
-      if (!exists) {
-        LocalLog.write('File missing: ${track.filePath}');
-        // Marking the queue snapshot avoids retry loops before a rescan.
-        final q = ref.read(queueProvider);
-        ref
-            .read(queueProvider.notifier)
-            .replace(
-              q.copyWith(
-                context: q.context
-                    .map(
-                      (t) => t.id == track.id ? t.copyWith(isMissing: true) : t,
-                    )
-                    .toList(),
-                manualQueue: q.manualQueue
-                    .where((t) => t.id != track.id)
-                    .toList(),
-              ),
-            );
+      if (track == null) {
+        LocalLog.write('File missing: ${requested.filePath}');
+        _markMissing(requested.id);
         _opening = false;
-        playNextTrack();
+        // A restored session stays silent, whatever happened to its track.
+        if (play) playNextTrack();
         return;
       }
       ref.read(currentTrackProvider.notifier).setTrack(track);
@@ -278,13 +390,12 @@ class PlaybackController {
 
   Future<void> seek(Duration position) async {
     await _stopTail();
+    if (_disposed) return;
     await ref.read(playerProvider).seek(position);
+    if (!_disposed) _seeks.add(position);
   }
 
-  Future<void> setVolume(double volume) async {
-    await _stopTail();
-    await ref.read(playerProvider).setVolume(volume.clamp(0, 100));
-  }
+  Future<void> setVolume(double volume) => _volume.set(volume);
 
   Future<void> play() async {
     final track = ref.read(currentTrackProvider);
@@ -314,17 +425,28 @@ class PlaybackController {
 
   void playFromContext(List<db.Track> tracks, int index) {
     if (index < 0 || index >= tracks.length) return;
+    final track = tracks[index];
+    final q = ref.read(queueProvider);
+    if (!identical(tracks, q.context)) {
+      _history.clear();
+    } else if (q.contextIndex >= 0 && q.contextIndex != index) {
+      _remember(q.contextIndex);
+    }
     ref.read(queueProvider.notifier).setContext(tracks, index);
-    unawaited(_open(tracks[index]));
+    unawaited(_open(track));
   }
 
-  void playQueuedTrackNow(db.Track track) {
+  /// Plays the queue entry at [index]. The same song may be queued more than
+  /// once; only this entry is used up.
+  void playQueuedAt(int index) {
     final q = ref.read(queueProvider);
+    if (index < 0 || index >= q.manualQueue.length) return;
+    final track = q.manualQueue[index];
     ref
         .read(queueProvider.notifier)
         .replace(
           q.copyWith(
-            manualQueue: q.manualQueue.where((t) => t.id != track.id).toList(),
+            manualQueue: [...q.manualQueue]..removeAt(index),
             playingFromManualQueue: true,
           ),
         );
@@ -337,28 +459,47 @@ class PlaybackController {
     repeat: ref.read(repeatModeProvider),
     current: ref.read(currentTrackProvider),
     completed: completed,
+    unavailable: _unavailable,
   );
 
   void playNextTrack({bool fromCompletion = false}) {
     final next = _next(completed: fromCompletion);
     if (next == null) return;
-    ref.read(queueProvider.notifier).replace(next.queue);
+    _advance(next.queue);
     unawaited(_open(next.track));
   }
 
   void playPreviousTrack() {
     final player = ref.read(playerProvider);
     if (player.state.position > const Duration(seconds: 3)) {
-      unawaited(player.seek(Duration.zero));
+      unawaited(seek(Duration.zero));
       return;
     }
     final q = ref.read(queueProvider);
-    var index = q.playingFromManualQueue ? q.contextIndex : q.contextIndex - 1;
-    while (index >= 0 && q.context[index].isMissing) {
-      index--;
+    bool playable(int i) =>
+        i >= 0 &&
+        i < q.context.length &&
+        !q.context[i].isMissing &&
+        !_unavailable.contains(q.context[i].id);
+    var index = q.playingFromManualQueue ? q.contextIndex : -1;
+    if (!playable(index)) {
+      if (ref.read(shuffleProvider)) {
+        index = -1;
+        while (_history.isNotEmpty && !playable(index)) {
+          index = _history.removeLast();
+        }
+      } else {
+        index = q.contextIndex - 1;
+        while (index >= 0 && !playable(index)) {
+          index--;
+        }
+        if (_history.isNotEmpty && _history.last == index) {
+          _history.removeLast();
+        }
+      }
     }
-    if (index < 0) {
-      unawaited(player.seek(Duration.zero));
+    if (!playable(index)) {
+      unawaited(seek(Duration.zero));
       return;
     }
     ref.read(queueProvider.notifier).moveToContextIndex(index);
@@ -392,30 +533,18 @@ class PlaybackController {
               : _next();
           // Stale flags can occur between a deletion and a watcher event.
           final attempted = <int>{};
-          while (next != null && !await File(next.track.filePath).exists()) {
+          while (next != null) {
+            final fresh = await _playable(next.track);
+            if (generation != _generation || _opening || _disposed) return;
+            if (fresh != null) {
+              next = NextTrack(fresh, next.queue);
+              break;
+            }
             if (!attempted.add(next.track.id)) {
               next = null;
               break;
             }
-            if (generation != _generation || _opening || _disposed) return;
-            final q = ref.read(queueProvider);
-            final missingId = next.track.id;
-            ref
-                .read(queueProvider.notifier)
-                .replace(
-                  q.copyWith(
-                    context: q.context
-                        .map(
-                          (t) => t.id == next!.track.id
-                              ? t.copyWith(isMissing: true)
-                              : t,
-                        )
-                        .toList(),
-                    manualQueue: q.manualQueue
-                        .where((t) => t.id != missingId)
-                        .toList(),
-                  ),
-                );
+            _markMissing(next.track.id);
             next = _next();
           }
           if (generation != _generation || _opening || _disposed) return;
@@ -472,7 +601,7 @@ class PlaybackController {
     }
     _prepared = null;
     ref.read(currentTrackProvider.notifier).setTrack(next.track);
-    ref.read(queueProvider.notifier).replace(next.queue);
+    _advance(next.queue);
     unawaited(ref.read(audioEngineProvider).reapplyRate());
     unawaited(
       ref.read(audioEngineProvider).setTrackGain(next.track.replayGainDb),
@@ -502,10 +631,11 @@ class PlaybackController {
       _fading = false;
       return;
     }
-    final volume = player.state.volume;
-    _fadeVolume = volume;
+    final queue = ref.read(queueProvider);
     final tail = Player();
     _tail = tail;
+    bool alive() => generation == _generation && !_disposed && _tail == tail;
+    var started = false, completed = false;
     var tailMs = 0;
     Duration? lastTail;
     final tailSubscription = tail.stream.position.listen((position) {
@@ -527,31 +657,52 @@ class PlaybackController {
       await engine.setRate(settings.playbackRate);
       await tail.setVolume(0);
       await tail.open(Media(outgoing.filePath, start: player.state.position));
-      if (generation != _generation || _disposed || _tail != tail) return;
+      if (!alive()) return;
       await _serialize(() async {
-        if (generation != _generation || _tail != tail) return;
-        await player.setVolume(0);
-        await tail.setVolume(volume);
+        // Loading the outgoing copy takes a moment, during which the queue can
+        // change or the player can reach the next track by itself. Either way
+        // [next] is stale; the following position tick starts over.
+        bool current() =>
+            alive() &&
+            identical(_prepared, next) &&
+            identical(ref.read(queueProvider), queue);
+        if (!current()) return;
+        await _volume.setCrossfade(0);
+        if (!alive()) return;
+        await tail.setVolume(_volume.target);
+        if (!current()) return;
+        started = true;
         _prepared = null;
         _opening = true;
         await player.open(Playlist([Media(next.track.filePath)]));
         if (generation != _generation || _disposed) return;
         ref.read(currentTrackProvider.notifier).setTrack(next.track);
-        ref.read(queueProvider.notifier).replace(next.queue);
+        _advance(next.queue);
         _opening = false;
         await ref.read(audioEngineProvider).reapplyRate();
         await ref
             .read(audioEngineProvider)
             .setTrackGain(next.track.replayGainDb);
       });
-      final duration = remaining.inMilliseconds.clamp(100, 12000);
-      while (generation == _generation && !_disposed && _tail == tail) {
+      if (!started) return;
+      // A track shorter than the fade has to be fully in before it ends.
+      final half = next.track.durationMs > 0
+          ? next.track.durationMs ~/ 2
+          : 12000;
+      final duration = min(remaining.inMilliseconds, half).clamp(100, 12000);
+      while (alive()) {
         await Future<void>.delayed(const Duration(milliseconds: 40));
+        if (!alive()) break;
+        if (player.state.completed) {
+          completed = true;
+          break;
+        }
         if (!player.state.playing) continue;
         final progress = (player.state.position.inMilliseconds / duration)
             .clamp(0.0, 1.0);
-        await tail.setVolume(volume * (1 - progress));
-        await player.setVolume(volume * progress);
+        await tail.setVolume(_volume.target * (1 - progress));
+        if (!alive()) break;
+        await _volume.setCrossfade(progress);
         if (progress >= 1) break;
       }
     } catch (e, st) {
@@ -564,6 +715,7 @@ class PlaybackController {
       }
       if (generation == _generation) _opening = false;
       if (_tail == tail) await _stopTail();
+      if (completed && generation == _generation && !_disposed) _onCompleted();
       _scheduleSync();
     }
   }

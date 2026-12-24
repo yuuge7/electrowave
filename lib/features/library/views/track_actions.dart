@@ -60,13 +60,9 @@ Future<void> showTrackActions(
     case 'play':
       ref.read(playbackControllerProvider).playFromContext(tracks, 0);
     case 'next':
-      for (final track in tracks.reversed) {
-        ref.read(queueProvider.notifier).playNext(track);
-      }
+      ref.read(queueProvider.notifier).playAllNext(tracks);
     case 'queue':
-      for (final track in tracks) {
-        ref.read(queueProvider.notifier).addToQueue(track);
-      }
+      ref.read(queueProvider.notifier).addAllToQueue(tracks);
     case 'favorite':
       for (final track in tracks) {
         await database.setFavorite(track.id, true);

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import '../../../core/app_paths.dart';
+import '../../../core/local_log.dart';
 
 enum AppThemeMode { system, light, dark }
 
@@ -59,7 +60,15 @@ class AppSettings {
     this.backupFolder,
     this.eqUserPresets = const {},
     this.inactivityStopMinutes = 0,
+    this.checkForUpdates = true,
+    this.announcedUpdate,
   });
+
+  /// Ask GitHub for the newest version at startup and once a day.
+  final bool checkForUpdates;
+
+  /// Version the user has already been told about, so it is said only once.
+  final String? announcedUpdate;
 
   final double eqPreampDb;
   final double crossfadeSeconds;
@@ -103,6 +112,8 @@ class AppSettings {
     List<double>? eqGainsDb,
     ReplayGainMode? replayGain,
     int? inactivityStopMinutes,
+    bool? checkForUpdates,
+    String? announcedUpdate,
   }) {
     return AppSettings(
       eqPreampDb: eqPreampDb ?? this.eqPreampDb,
@@ -122,6 +133,8 @@ class AppSettings {
       replayGain: replayGain ?? this.replayGain,
       inactivityStopMinutes:
           inactivityStopMinutes ?? this.inactivityStopMinutes,
+      checkForUpdates: checkForUpdates ?? this.checkForUpdates,
+      announcedUpdate: announcedUpdate ?? this.announcedUpdate,
     );
   }
 
@@ -140,6 +153,8 @@ class AppSettings {
     'eqGainsDb': eqGainsDb,
     'replayGain': replayGain.name,
     'inactivityStopMinutes': inactivityStopMinutes,
+    'checkForUpdates': checkForUpdates,
+    'announcedUpdate': announcedUpdate,
   };
 
   static AppSettings fromJson(Map<String, dynamic> json) {
@@ -218,6 +233,11 @@ class AppSettings {
         final num minutes when minutes >= 0 => minutes.toInt(),
         _ => 0,
       },
+      checkForUpdates: json['checkForUpdates'] != false,
+      announcedUpdate: switch (json['announcedUpdate']) {
+        final String version => version,
+        _ => null,
+      },
     );
   }
 }
@@ -237,14 +257,22 @@ class SettingsPersistence {
     try {
       final file = await _settingsFile();
       if (!await file.exists()) return const AppSettings();
-      final json = jsonDecode(await file.readAsString());
-      if (json is! Map<String, dynamic>) return const AppSettings();
-      return AppSettings.fromJson(json);
-    } catch (e) {
-      debugPrint('Settings load failed: $e');
+      try {
+        final json = jsonDecode(await file.readAsString());
+        return AppSettings.fromJson(json as Map<String, dynamic>);
+      } catch (_) {
+        // The next save replaces the file, so keep what could not be read.
+        await file.copy('${file.path}.unreadable');
+        rethrow;
+      }
+    } catch (e, st) {
+      LocalLog.write(e, st);
       return const AppSettings();
     }
   }
+
+  /// Completes when every save so far is on disk.
+  Future<void> flush() => _pending;
 
   Future<void> save(AppSettings settings) {
     _pending = _pending.then((_) => _save(settings));

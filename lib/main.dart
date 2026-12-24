@@ -45,7 +45,7 @@ void main(List<String> arguments) {
 List<String> launchFiles = [];
 Future<void> _start(List<String> arguments) async {
   WidgetsFlutterBinding.ensureInitialized();
-  launchFiles = arguments.where((path) => !path.startsWith('-')).toList();
+  launchFiles = argumentPaths(arguments);
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
     LocalLog.write(details.exception, details.stack);

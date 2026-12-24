@@ -468,6 +468,7 @@ void main() {
           );
     await container.read(audioEngineProvider).applyAudioSettings(settings);
     final actual = tracks.first.copyWith(filePath: sample, durationMs: 180000);
+    await db.update(db.tracks).replace(actual);
     final errors = <String>[];
     final subscription = player.stream.error.listen(errors.add);
     container.read(playbackControllerProvider).playFromContext([
@@ -552,7 +553,7 @@ void main() {
       final controller = container.read(playbackControllerProvider);
       container.read(scrobblingServiceProvider);
       await container.read(settingsControllerProvider.notifier).setCrossfade(1);
-      await player.setVolume(40);
+      await controller.setVolume(40);
       controller.playFromContext(tracks, 0);
       await until(
         () =>
@@ -572,4 +573,93 @@ void main() {
       expect(container.read(queueProvider).contextIndex, 1);
     },
   );
+
+  test('shuffled previous retraces what was played', () async {
+    final controller = container.read(playbackControllerProvider);
+    int? current() => container.read(currentTrackProvider)?.id;
+    int index() => container.read(queueProvider).contextIndex;
+    container.read(shuffleProvider.notifier).set(true);
+    controller.playFromContext(tracks, 0);
+    await until(() => current() == tracks[0].id);
+    final order = [0];
+    for (var i = 0; i < 4; i++) {
+      controller.playNextTrack();
+      order.add(index());
+      await until(() => current() == tracks[order.last].id);
+    }
+    for (final expected in order.reversed.skip(1)) {
+      controller.playPreviousTrack();
+      expect(index(), expected);
+      await until(() => current() == tracks[expected].id);
+    }
+    controller.playPreviousTrack();
+    expect(index(), 0);
+  });
+
+  test('tapping a queued song uses up only that entry', () async {
+    final controller = container.read(playbackControllerProvider);
+    container.read(queueProvider.notifier).addAllToQueue([
+      tracks[1],
+      tracks[2],
+      tracks[1],
+    ]);
+    controller.playQueuedAt(2);
+    expect(container.read(queueProvider).manualQueue.map((t) => t.id), [
+      tracks[1].id,
+      tracks[2].id,
+    ]);
+    await until(() => container.read(currentTrackProvider)?.id == tracks[1].id);
+  });
+
+  test('a track removed while it is next in line does not play', () async {
+    final controller = container.read(playbackControllerProvider);
+    String? upcoming() => player.state.playlist.medias.length == 2
+        ? player.state.playlist.medias[1].uri
+        : null;
+    controller.playFromContext(tracks, 0);
+    await until(() => upcoming() == Media(tracks[1].filePath).uri);
+    await db.softDeleteMany([tracks[1].id]);
+    await until(() => upcoming() == Media(tracks[2].filePath).uri);
+    // Undo makes it playable again.
+    await db.restoreTrack(tracks[1].id);
+    await until(() => upcoming() == Media(tracks[1].filePath).uri);
+  });
+
+  test('fades leave the chosen volume alone and undo themselves', () async {
+    final controller = container.read(playbackControllerProvider);
+    final volume = container.read(playerVolumeProvider.notifier);
+    await controller.setVolume(60);
+    await volume.setSleepFade(0.5);
+    expect(container.read(playerVolumeProvider), 60);
+    await until(() => (player.state.volume - 30).abs() < 0.5);
+    await controller.setVolume(80);
+    await until(() => (player.state.volume - 40).abs() < 0.5);
+    await volume.setSleepFade(1);
+    await until(() => (player.state.volume - 80).abs() < 0.5);
+    await volume.toggleMute();
+    expect(container.read(playerVolumeProvider), 0);
+    await volume.toggleMute();
+    expect(container.read(playerVolumeProvider), 80);
+
+    // Seeking away in the middle of a crossfade ends it at full volume.
+    await container.read(settingsControllerProvider.notifier).setCrossfade(3);
+    controller.playFromContext(tracks, 0);
+    await until(() => player.state.position.inMilliseconds > 200);
+    await controller.seek(const Duration(milliseconds: 3300));
+    await until(() => container.read(currentTrackProvider)?.id == tracks[1].id);
+    await until(() => player.state.position.inMilliseconds > 400);
+    expect(player.state.volume, lessThan(79));
+    await controller.seek(const Duration(milliseconds: 1000));
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    expect(player.state.volume, closeTo(80, 0.5));
+    expect(container.read(playerVolumeProvider), 80);
+  });
+
+  test('listening time is on disk after an explicit flush', () async {
+    final flush = container.read(scrobblingServiceProvider);
+    container.read(playbackControllerProvider).playFromContext(tracks, 0);
+    await until(() => player.state.position.inMilliseconds > 2000);
+    await flush();
+    expect(await db.watchTotalListenedMs().first, greaterThan(1000));
+  });
 }

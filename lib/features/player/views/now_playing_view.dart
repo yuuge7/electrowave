@@ -1,40 +1,30 @@
 import '../services/audio_file_info.dart';
+import '../services/lyrics.dart';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:ui';
-import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import '../../../core/database/app_database.dart';
+import '../../library/providers/library_provider.dart';
 import '../../library/views/browse_views.dart';
 import '../providers/player_provider.dart';
 import '../providers/queue_provider.dart';
 import '../../../shared/theme/app_theme.dart';
 
-final lyricsProvider = FutureProvider.family<String, int>((ref, id) async {
-  final track = ref.read(currentTrackProvider);
-  if (track == null || track.id != id) return '';
-  final path = track.filePath;
-  return Isolate.run(() {
-    for (final extension in ['.lrc', '.txt']) {
-      final file = File(p.setExtension(path, extension));
-      if (file.existsSync()) return file.readAsStringSync();
-    }
-    try {
-      return readMetadata(File(path), getImage: false).lyrics ?? '';
-    } catch (_) {
-      return '';
-    }
-  });
-});
+/// Read again each time the view opens, so a lyrics file added meanwhile
+/// shows up.
+final lyricsProvider = FutureProvider.autoDispose.family<String, String>(
+  (ref, path) => Isolate.run(() => readLyrics(path)),
+);
 
 class NowPlayingView extends ConsumerWidget {
   const NowPlayingView({super.key, required this.onClose});
   final VoidCallback onClose;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final track = ref.watch(currentTrackProvider);
+    final track = ref.watch(liveCurrentTrackProvider);
     if (track == null) {
       return Center(
         child: Column(
@@ -50,10 +40,12 @@ class NowPlayingView extends ConsumerWidget {
       );
     }
     final queue = ref.watch(queueProvider);
-    final next = [
-      ...queue.manualQueue,
-      ...queue.upcomingFromContext,
-    ].where((t) => !t.isMissing).take(6).toList();
+    final unavailable = ref.watch(unavailableTracksProvider).value ?? const {};
+    final next = queue.manualQueue
+        .followedBy(queue.upcomingFromContext)
+        .where((t) => !t.isMissing && !unavailable.contains(t.id))
+        .take(6)
+        .toList();
     final colors = context.colors;
     return Stack(
       fit: StackFit.expand,
@@ -123,17 +115,12 @@ class NowPlayingView extends ConsumerWidget {
                       ),
                       const SizedBox(height: 16),
                       ref
-                          .watch(lyricsProvider(track.id))
+                          .watch(lyricsProvider(track.filePath))
                           .when(
                             data: (text) => SelectableText(
                               text.isEmpty
                                   ? 'Add a .lrc or .txt file beside this track to see lyrics here.'
-                                  : text
-                                        .replaceAll(
-                                          RegExp(r'\[\d+:\d+(?:\.\d+)?\]'),
-                                          '',
-                                        )
-                                        .trim(),
+                                  : text,
                               style: TextStyle(
                                 fontSize: 18,
                                 height: 1.8,
@@ -178,7 +165,7 @@ class NowPlayingView extends ConsumerWidget {
   }
 }
 
-final audioFileInfoProvider = FutureProvider.family<String, String>(
+final audioFileInfoProvider = FutureProvider.autoDispose.family<String, String>(
   (ref, path) => Isolate.run(() => describeAudioFile(path)),
 );
 
@@ -232,7 +219,7 @@ class MiniPlayer extends ConsumerWidget {
   final VoidCallback onExpand;
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final track = ref.watch(currentTrackProvider);
+    final track = ref.watch(liveCurrentTrackProvider);
     return Material(
       child: Padding(
         padding: const EdgeInsets.all(12),

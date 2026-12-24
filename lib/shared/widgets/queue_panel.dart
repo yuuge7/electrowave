@@ -1,3 +1,4 @@
+import '../../features/library/providers/library_provider.dart';
 import '../../features/library/views/track_actions.dart';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -90,12 +91,35 @@ class QueuePanel extends ConsumerWidget {
     );
   }
 
+  Widget _header(String text, ElectrowaveColors colors, {Widget? trailing}) =>
+      SliverToBoxAdapter(
+        child: _sectionHeader(text, colors, trailing: trailing),
+      );
+
+  void _clearQueue(BuildContext context, WidgetRef ref) {
+    final before = ref.read(queueProvider);
+    // The panel can be closed before Undo is pressed.
+    final notifier = ref.read(queueProvider.notifier);
+    notifier.clearQueue();
+    showUndo(context, 'Queue cleared.', () async {
+      notifier.playAllNext(before.manualQueue);
+    });
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final queue = ref.watch(queueProvider);
-    final currentTrack = ref.watch(currentTrackProvider);
+    final currentTrack = ref.watch(liveCurrentTrackProvider);
     final controller = ref.read(playbackControllerProvider);
-    final upcoming = queue.upcomingFromContext;
+    final unavailable = ref.watch(unavailableTracksProvider).value ?? const {};
+    // Positions in the context; tracks that will be skipped are left out.
+    final upcoming = [
+      if (queue.contextIndex >= 0)
+        for (var i = queue.contextIndex + 1; i < queue.context.length; i++)
+          if (!queue.context[i].isMissing &&
+              !unavailable.contains(queue.context[i].id))
+            i,
+    ];
     final colors = context.colors;
 
     return Container(
@@ -133,34 +157,25 @@ class QueuePanel extends ConsumerWidget {
               ),
             ),
             Expanded(
-              child: ListView(
-                children: [
+              // A context can be the whole library, so rows are built lazily.
+              child: CustomScrollView(
+                slivers: [
                   if (currentTrack != null) ...[
-                    _sectionHeader('Now playing', colors),
-                    _trackTile(currentTrack, colors, highlighted: true),
+                    _header('Now playing', colors),
+                    SliverToBoxAdapter(
+                      child: _trackTile(
+                        currentTrack,
+                        colors,
+                        highlighted: true,
+                      ),
+                    ),
                   ],
                   if (queue.manualQueue.isNotEmpty) ...[
-                    _sectionHeader(
+                    _header(
                       'Next in queue',
                       colors,
                       trailing: TextButton(
-                        onPressed: () {
-                          final before = ref.read(queueProvider);
-                          ref.read(queueProvider.notifier).clearQueue();
-                          showUndo(context, 'Queue cleared.', () async {
-                            final current = ref.read(queueProvider);
-                            ref
-                                .read(queueProvider.notifier)
-                                .replace(
-                                  current.copyWith(
-                                    manualQueue: [
-                                      ...before.manualQueue,
-                                      ...current.manualQueue,
-                                    ],
-                                  ),
-                                );
-                          });
-                        },
+                        onPressed: () => _clearQueue(context, ref),
                         child: Text(
                           'Clear',
                           style: TextStyle(
@@ -171,27 +186,25 @@ class QueuePanel extends ConsumerWidget {
                       ),
                     ),
                     // Drag to reorder what plays next.
-                    ReorderableListView(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      buildDefaultDragHandles: false,
+                    SliverReorderableList(
+                      itemCount: queue.manualQueue.length,
                       // onReorderItem hands over the index already adjusted for
                       // the removed item, which is what reorderQueue expects.
                       onReorderItem: (oldIndex, newIndex) => ref
                           .read(queueProvider.notifier)
                           .reorderQueue(oldIndex, newIndex),
-                      children: [
-                        for (final entry in queue.manualQueue.asMap().entries)
-                          ReorderableDragStartListener(
-                            key: ValueKey(
-                              'queue-${entry.key}-${entry.value.id}',
-                            ),
-                            index: entry.key,
+                      itemBuilder: (context, index) {
+                        final track = queue.manualQueue[index];
+                        return ReorderableDragStartListener(
+                          key: ValueKey('queue-$index-${track.id}'),
+                          index: index,
+                          // A row being dragged leaves the panel's Material.
+                          child: Material(
+                            color: colors.surface,
                             child: _trackTile(
-                              entry.value,
+                              track,
                               colors,
-                              onTap: () =>
-                                  controller.playQueuedTrackNow(entry.value),
+                              onTap: () => controller.playQueuedAt(index),
                               trailing: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -209,24 +222,26 @@ class QueuePanel extends ConsumerWidget {
                                     ),
                                     onPressed: () => ref
                                         .read(queueProvider.notifier)
-                                        .removeFromQueue(entry.key),
+                                        .removeFromQueue(index),
                                   ),
                                 ],
                               ),
                             ),
                           ),
-                      ],
+                        );
+                      },
                     ),
                   ],
                   if (upcoming.isNotEmpty) ...[
-                    _sectionHeader('Next up', colors),
-                    ...upcoming.asMap().entries.map(
-                      (entry) => _trackTile(
-                        entry.value,
+                    _header('Next up', colors),
+                    SliverList.builder(
+                      itemCount: upcoming.length,
+                      itemBuilder: (context, index) => _trackTile(
+                        queue.context[upcoming[index]],
                         colors,
                         onTap: () => controller.playFromContext(
                           queue.context,
-                          queue.contextIndex + 1 + entry.key,
+                          upcoming[index],
                         ),
                       ),
                     ),
@@ -234,11 +249,16 @@ class QueuePanel extends ConsumerWidget {
                   if (currentTrack == null &&
                       queue.manualQueue.isEmpty &&
                       upcoming.isEmpty)
-                    Padding(
+                    SliverPadding(
                       padding: const EdgeInsets.all(24),
-                      child: Text(
-                        'Nothing queued.\nPlay a track or right-click one to add it to the queue.',
-                        style: TextStyle(color: colors.textFaint, fontSize: 13),
+                      sliver: SliverToBoxAdapter(
+                        child: Text(
+                          'Nothing queued.\nPlay a track or right-click one to add it to the queue.',
+                          style: TextStyle(
+                            color: colors.textFaint,
+                            fontSize: 13,
+                          ),
+                        ),
                       ),
                     ),
                 ],

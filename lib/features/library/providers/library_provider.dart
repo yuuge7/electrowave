@@ -120,7 +120,16 @@ final artistsProvider = StreamProvider<List<ArtistSummary>>((ref) {
 });
 
 final foldersProvider = StreamProvider<List<FolderSummary>>((ref) {
-  return ref.watch(databaseProvider).watchFolders();
+  final search = ref.watch(searchQueryProvider).trim().toLowerCase();
+  return ref
+      .watch(databaseProvider)
+      .watchFolders()
+      .map(
+        (folders) => [
+          for (final folder in folders)
+            if (folder.path.toLowerCase().contains(search)) folder,
+        ],
+      );
 });
 
 final albumTracksProvider = StreamProvider.family<List<Track>, String>((
@@ -167,6 +176,11 @@ final smartListTracksProvider = StreamProvider.family<List<Track>, SmartList>((
 /// edits show up without restarting playback.
 final liveTrackProvider = StreamProvider.family<Track?, int>((ref, id) {
   return ref.watch(databaseProvider).watchTrackById(id);
+});
+
+/// Ids of tracks that can't be played right now: removed, or file missing.
+final unavailableTracksProvider = StreamProvider<Set<int>>((ref) {
+  return ref.watch(databaseProvider).watchUnavailableIds();
 });
 
 /// Soft-deleted tracks, shown in Settings → Removed tracks.

@@ -15,6 +15,8 @@ import '../../library/views/browse_views.dart';
 import '../../library/views/tag_editor_dialog.dart';
 import '../../player/providers/player_provider.dart';
 import '../../player/providers/queue_provider.dart';
+import '../../../core/file_paths.dart';
+import '../../../core/local_log.dart';
 import '../../../main.dart';
 import '../../../shared/theme/app_theme.dart';
 import '../../../core/database/app_database.dart' as db;
@@ -158,6 +160,37 @@ class PlaylistsView extends ConsumerWidget {
     }
   }
 
+  Future<void> _exportM3u(
+    BuildContext context,
+    WidgetRef ref,
+    String name,
+    List<db.Track> tracks,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    final exchange = FileExchange(ref.read(databaseProvider));
+    try {
+      final path = await FilePicker.platform.saveFile(
+        fileName: '${safeFileName(name)}.m3u8',
+        type: FileType.custom,
+        allowedExtensions: ['m3u8'],
+      );
+      if (path == null) return;
+      await exchange.exportPlaylist(withExtension(path, '.m3u8'), tracks);
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Playlist exported.')),
+      );
+    } catch (e, st) {
+      LocalLog.write(e, st);
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not export the playlist. Choose another folder and try again.',
+          ),
+        ),
+      );
+    }
+  }
+
   PopupMenuItem<String> _menuItem(
     String value,
     IconData icon,
@@ -242,15 +275,7 @@ class PlaylistsView extends ConsumerWidget {
             onPressed: () async {
               final database = ref.read(databaseProvider);
 
-              final membership = await database
-                  .watchPlaylistTracks(playlist.id)
-                  .first;
-              await (database.delete(
-                database.playlistTracks,
-              )..where((t) => t.playlistId.equals(playlist.id))).go();
-              await (database.delete(
-                database.playlists,
-              )..where((t) => t.id.equals(playlist.id))).go();
+              final members = await database.deletePlaylist(playlist.id);
 
               if (ref.read(selectedPlaylistIdProvider) == playlist.id) {
                 ref.read(selectedPlaylistIdProvider.notifier).select(null);
@@ -258,22 +283,11 @@ class PlaylistsView extends ConsumerWidget {
 
               if (context.mounted) {
                 Navigator.pop(context);
-                showUndo(context, 'Playlist deleted.', () async {
-                  await database
-                      .into(database.playlists)
-                      .insert(
-                        db.PlaylistsCompanion(
-                          id: drift.Value(playlist.id),
-                          name: drift.Value(playlist.name),
-                          folder: drift.Value(playlist.folder),
-                          rulesJson: drift.Value(playlist.rulesJson),
-                        ),
-                      );
-                  await database.addTracksToPlaylist(
-                    playlist.id,
-                    membership.map((t) => t.id).toList(),
-                  );
-                });
+                showUndo(
+                  context,
+                  'Playlist deleted.',
+                  () => database.restorePlaylist(playlist, members),
+                );
               }
             },
             child: const Text(
@@ -388,18 +402,8 @@ class PlaylistsView extends ConsumerWidget {
                 IconButton(
                   tooltip: 'Export M3U8 playlist',
                   icon: const Icon(Icons.download),
-                  onPressed: () async {
-                    final path = await FilePicker.platform.saveFile(
-                      fileName: '$playlistName.m3u8',
-                      type: FileType.custom,
-                      allowedExtensions: ['m3u8'],
-                    );
-                    if (path != null) {
-                      await FileExchange(
-                        ref.read(databaseProvider),
-                      ).exportPlaylist(path, tracks);
-                    }
-                  },
+                  onPressed: () =>
+                      _exportM3u(context, ref, playlistName, tracks),
                 ),
                 FilledButton.icon(
                   style: FilledButton.styleFrom(
@@ -650,11 +654,18 @@ class PlaylistsView extends ConsumerWidget {
                       Expanded(
                         child: playlistsAsync.when(
                           data: (allPlaylists) {
+                            int compare(String a, String b) =>
+                                a.toLowerCase().compareTo(b.toLowerCase());
                             final playlists = [...allPlaylists]
-                              ..sort(
-                                (a, b) => '${a.folder ?? ""} ${a.name}'
-                                    .compareTo('${b.folder ?? ""} ${b.name}'),
-                              );
+                              ..sort((a, b) {
+                                final folder = compare(
+                                  a.folder ?? '',
+                                  b.folder ?? '',
+                                );
+                                return folder != 0
+                                    ? folder
+                                    : compare(a.name, b.name);
+                              });
                             if (playlists.isEmpty) {
                               return Center(
                                 child: Text(
@@ -828,31 +839,37 @@ class PlaylistsView extends ConsumerWidget {
                             return tracksAsync.when(
                               data: (tracks) {
                                 if (tracks.isEmpty) {
+                                  final smart =
+                                      selectedPlaylist?.rulesJson != null;
                                   return Center(
                                     child: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
                                         Text(
-                                          'This playlist is empty.',
+                                          smart
+                                              ? 'No songs match this playlist\'s rules yet.'
+                                              : 'This playlist is empty.',
                                           style: TextStyle(
                                             color: colors.textFaint,
                                           ),
                                         ),
-                                        const SizedBox(height: 12),
-                                        FilledButton.icon(
-                                          style: FilledButton.styleFrom(
-                                            backgroundColor: colors.accent,
-                                            foregroundColor: colors.onAccent,
+                                        if (!smart) ...[
+                                          const SizedBox(height: 12),
+                                          FilledButton.icon(
+                                            style: FilledButton.styleFrom(
+                                              backgroundColor: colors.accent,
+                                              foregroundColor: colors.onAccent,
+                                            ),
+                                            onPressed: () => _addSongs(
+                                              context,
+                                              ref,
+                                              selectedPlaylistId,
+                                              name,
+                                            ),
+                                            icon: const Icon(Icons.library_add),
+                                            label: const Text('Add songs'),
                                           ),
-                                          onPressed: () => _addSongs(
-                                            context,
-                                            ref,
-                                            selectedPlaylistId,
-                                            name,
-                                          ),
-                                          icon: const Icon(Icons.library_add),
-                                          label: const Text('Add songs'),
-                                        ),
+                                        ],
                                       ],
                                     ),
                                   );

@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:path/path.dart' as p;
 
+import '../../core/app_paths.dart';
+
 /// Installs the freedesktop integration files Electrowave needs for its
 /// taskbar/launcher icon on Linux.
 ///
@@ -18,9 +20,7 @@ class LinuxDesktopIntegration {
     try {
       final home = Platform.environment['HOME'];
       if (home == null || home.isEmpty) return;
-      final dataHome =
-          Platform.environment['XDG_DATA_HOME'] ??
-          p.join(home, '.local', 'share');
+      final dataHome = linuxDataHome();
 
       // 1. Icon into the user hicolor theme, named after the app id so
       // Icon= below resolves everywhere (taskbar, launcher, switcher).
@@ -53,11 +53,12 @@ Version=1.0
 Name=Electrowave
 GenericName=Media Player
 Comment=Play local music
-Exec="$exec"
+Exec="$exec" %F
 Icon=$_appId
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/mp4;audio/ogg;audio/opus;audio/x-wav;audio/aac;audio/x-aiff;audio/x-ms-wma;audio/x-ape;audio/x-wavpack;audio/x-matroska;
 StartupWMClass=$_appId
 ''';
 

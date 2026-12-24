@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart';
 import 'dart:async';
 import 'package:image/image.dart' as img;
 import '../../../core/app_paths.dart';
+import '../../../core/file_paths.dart';
 import '../../../core/local_log.dart';
 import 'package:path/path.dart' as p;
 import 'package:drift/drift.dart';
@@ -87,7 +88,7 @@ ParsedTags parseTags(String filePath, {bool withImage = true}) {
     final String? albumArtist = switch (raw) {
       Mp3Metadata m => m.bandOrOrchestra,
       VorbisMetadata m =>
-        m.unknowns['ALBUMARTIST'] ??
+        m.albumArtist.firstOrNull ??
             m.unknowns['ALBUM ARTIST'] ??
             (m.unknowns['COMPILATION'] == '1' ? 'Various artists' : null),
       ApeMetadata m => m.albumArtist,
@@ -184,45 +185,54 @@ class MetadataScanner {
     _running = true;
     _cancelled = false;
     var done = 0, errors = 0;
-    final files = <String>{};
+    // By path key, so a file reached under two spellings is scanned once.
+    final files = <String, String>{};
+    final roots = <String>[];
     onProgress?.call(const ScanProgress(running: true));
     try {
       for (final path in paths) {
         if (_cancelled) break;
         if (await FileSystemEntity.isDirectory(path)) {
-          try {
-            await for (final entity in Directory(
-              path,
-            ).list(recursive: true, followLinks: false)) {
-              if (_cancelled) break;
-              if (entity is File &&
-                  kAudioExtensions.contains(
-                    p.extension(entity.path).toLowerCase(),
-                  )) {
-                files.add(p.normalize(p.absolute(entity.path)));
-              }
+          roots.add(path);
+          await for (final file in filesBelow(
+            path,
+            onError: (e, st) {
+              errors++;
+              LocalLog.write(e, st);
+            },
+          )) {
+            if (_cancelled) break;
+            if (kAudioExtensions.contains(
+              p.extension(file.path).toLowerCase(),
+            )) {
+              final found = p.normalize(p.absolute(file.path));
+              files[pathKey(found)] = found;
             }
-          } catch (e, st) {
-            errors++;
-            LocalLog.write(e, st);
           }
         } else if (kAudioExtensions.contains(p.extension(path).toLowerCase()) &&
             await File(path).exists()) {
-          files.add(p.normalize(p.absolute(path)));
+          final found = p.normalize(p.absolute(path));
+          files[pathKey(found)] = found;
         }
       }
       final dir = await appDataDirectory();
       final covers = await Directory(
         p.join(dir.path, 'covers'),
       ).create(recursive: true);
-      final existing = {
-        for (final t in await db.select(db.tracks).get()) t.filePath: t,
-      };
-      for (final path in files) {
+      final rows = await db.select(db.tracks).get();
+      final existing = <String, Track>{};
+      for (final track in rows) {
+        final key = pathKey(track.filePath);
+        // Older versions could store one file twice; prefer the visible row.
+        if (existing[key]?.isDeleted ?? true) existing[key] = track;
+      }
+      final folderArt = <String, String?>{};
+      for (final MapEntry(:key, value: path) in files.entries) {
         if (_cancelled) break;
         try {
           final stat = await File(path).stat();
-          final old = existing[path];
+          if (stat.type == FileSystemEntityType.notFound) continue;
+          final old = existing[key];
           if (old != null &&
               old.modifiedMs == stat.modified.millisecondsSinceEpoch &&
               old.fileSize == stat.size &&
@@ -230,62 +240,15 @@ class MetadataScanner {
             if (old.isDeleted && reviveDeleted) await db.restoreTrack(old.id);
           } else {
             final metadata = await Isolate.run(() => parseTags(path));
-            String? art;
-            if (metadata.artBytes?.isNotEmpty ?? false) {
-              // Hash based on bytes, independent of Dart's process hash seed.
-              var hash = 2166136261;
-              for (final byte in metadata.artBytes!) {
-                hash = ((hash ^ byte) * 16777619) & 0xffffffff;
-              }
-              final image = File(
-                p.join(covers.path, '${hash.toRadixString(16)}.jpg'),
-              );
-              if (!await image.exists()) {
-                final bytes = metadata.artBytes!;
-                final thumb = await Isolate.run(() {
-                  final decoded = img.decodeImage(bytes);
-                  return decoded == null
-                      ? bytes
-                      : img.encodeJpg(
-                          img.copyResize(decoded, width: 512),
-                          quality: 88,
-                        );
-                });
-                await image.writeAsBytes(thumb);
-              }
-              art = image.path;
-            } else {
-              art = await _findFolderArt(p.dirname(path));
-              if (art != null) {
-                final folderImage = art;
-                final thumbPath = p.join(
-                  covers.path,
-                  'folder_${_stableHash(folderImage)}.jpg',
-                );
-                final image = File(thumbPath);
-                if (!await image.exists() ||
-                    (await File(
-                      folderImage,
-                    ).lastModified()).isAfter(await image.lastModified())) {
-                  await Isolate.run(() {
-                    final decoded = img.decodeImage(
-                      File(folderImage).readAsBytesSync(),
-                    );
-                    if (decoded != null) {
-                      File(thumbPath).writeAsBytesSync(
-                        img.encodeJpg(
-                          img.copyResize(decoded, width: 512),
-                          quality: 88,
-                        ),
-                      );
-                    }
-                  });
-                }
-                if (await image.exists()) art = image.path;
-              }
-            }
+            final embedded = metadata.artBytes;
+            final art =
+                (embedded == null || embedded.isEmpty
+                    ? null
+                    : await _embeddedArt(embedded, covers)) ??
+                await _folderArt(p.dirname(path), covers, folderArt);
             final values = TracksCompanion(
-              filePath: Value(path),
+              // Paths differing only in case are one file on Windows.
+              filePath: Value(old?.filePath ?? path),
               title: Value(
                 _clean(metadata.title) ?? p.basenameWithoutExtension(path),
               ),
@@ -334,12 +297,12 @@ class MetadataScanner {
       // Only inspect rows inside the requested roots. A cancelled scan must not
       // mark undiscovered files missing, and a soft delete stays a soft delete.
       if (!_cancelled) {
-        for (final track in existing.values) {
-          if (!paths.any(
-            (root) =>
-                p.equals(root, track.filePath) ||
-                p.isWithin(root, track.filePath),
-          )) {
+        final requested = {for (final path in paths) pathKey(p.absolute(path))};
+        for (final track in rows) {
+          final key = pathKey(track.filePath);
+          if (files.containsKey(key)) continue;
+          if (!requested.contains(key) &&
+              !roots.any((root) => p.isWithin(root, track.filePath))) {
             continue;
           }
           final missing = !await File(track.filePath).exists();
@@ -373,6 +336,63 @@ class MetadataScanner {
       hash = (hash * 31 + code) & 0xffffffff;
     }
     return hash;
+  }
+
+  /// A 512 px JPEG of [bytes], the bytes themselves if the format is unknown, or
+  /// null if the image is damaged. A bad cover must not cost the song its place
+  /// in the library.
+  static Future<Uint8List?> _thumbnail(Uint8List bytes) => Isolate.run(() {
+    try {
+      final decoded = img.decodeImage(bytes);
+      return decoded == null
+          ? bytes
+          : img.encodeJpg(img.copyResize(decoded, width: 512), quality: 88);
+    } catch (_) {
+      return null;
+    }
+  });
+
+  Future<String?> _embeddedArt(Uint8List bytes, Directory covers) async {
+    // Hash based on bytes, independent of Dart's process hash seed.
+    var hash = 2166136261;
+    for (final byte in bytes) {
+      hash = ((hash ^ byte) * 16777619) & 0xffffffff;
+    }
+    final image = File(p.join(covers.path, '${hash.toRadixString(16)}.jpg'));
+    if (!await image.exists()) {
+      final thumb = await _thumbnail(bytes);
+      if (thumb == null) return null;
+      await image.writeAsBytes(thumb);
+    }
+    return image.path;
+  }
+
+  Future<String?> _folderArt(
+    String folder,
+    Directory covers,
+    Map<String, String?> cache,
+  ) async {
+    if (cache.containsKey(folder)) return cache[folder];
+    String? result;
+    try {
+      final source = await _findFolderArt(folder);
+      if (source != null) {
+        final image = File(
+          p.join(covers.path, 'folder_${_stableHash(source)}.jpg'),
+        );
+        if (!await image.exists() ||
+            (await File(
+              source,
+            ).lastModified()).isAfter(await image.lastModified())) {
+          final thumb = await _thumbnail(await File(source).readAsBytes());
+          if (thumb != null) await image.writeAsBytes(thumb);
+        }
+        if (await image.exists()) result = image.path;
+      }
+    } catch (e, st) {
+      LocalLog.write(e, st);
+    }
+    return cache[folder] = result;
   }
 
   Future<String?> _findFolderArt(String folder) async {

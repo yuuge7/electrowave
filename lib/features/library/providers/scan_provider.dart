@@ -1,3 +1,4 @@
+import 'package:path/path.dart' as p;
 import 'package:watcher/watcher.dart';
 import 'dart:async';
 import 'dart:io';
@@ -71,31 +72,52 @@ class ScanController extends Notifier<ScanProgress> {
       }
     });
     scheduleMicrotask(() async {
-      final database = ref.read(databaseProvider);
-      final tracks = await database.select(database.tracks).get();
-      if (ref.mounted && _folders.isEmpty && tracks.isNotEmpty) {
-        await _scanner.scanPaths(tracks.map((t) => t.filePath).toList());
+      try {
+        // Until the saved settings are in, "no folders" says nothing.
+        await ref.read(settingsControllerProvider.notifier).ready;
+        if (!ref.mounted) return;
+        if (ref.read(settingsControllerProvider).libraryFolders.isNotEmpty) {
+          return;
+        }
+        final database = ref.read(databaseProvider);
+        final tracks = await database.select(database.tracks).get();
+        if (ref.mounted && _folders.isEmpty && tracks.isNotEmpty) {
+          await _scanner.scanPaths(tracks.map((t) => t.filePath).toList());
+        }
+      } catch (e, st) {
+        LocalLog.write(e, st);
       }
     });
     return const ScanProgress();
   }
 
+  void _scheduleRescan() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(seconds: 2), rescan);
+  }
+
   Future<void> _watch() async {
     final revision = ++_watchRevision;
-    for (final watcher in _watchers) {
+    // Taken over before the first await: a second call may arrive meanwhile.
+    final previous = List.of(_watchers);
+    _watchers.clear();
+    for (final watcher in previous) {
       await watcher.cancel();
     }
-    _watchers.clear();
     if (revision != _watchRevision || !ref.mounted) return;
-    for (final folder in _folders) {
+    for (final folder in List.of(_folders)) {
       try {
         if (await Directory(folder).exists()) {
           if (revision != _watchRevision || !ref.mounted) return;
           _watchers.add(
-            DirectoryWatcher(folder).events.listen((_) {
-              _debounce?.cancel();
-              _debounce = Timer(const Duration(seconds: 2), rescan);
-            }, onError: (Object error) => LocalLog.write(error)),
+            DirectoryWatcher(folder).events.listen(
+              (_) => _scheduleRescan(),
+              onError: (Object error) {
+                // Events were lost, so look at the folder again.
+                LocalLog.write(error);
+                _scheduleRescan();
+              },
+            ),
           );
         }
       } catch (e, st) {
@@ -110,7 +132,17 @@ class ScanController extends Notifier<ScanProgress> {
     _scanner.cancel();
   }
 
+  /// Cancels and returns once the scanner has stopped writing to the library.
+  Future<void> stop() async {
+    _debounce?.cancel();
+    cancel();
+    while (ref.mounted && state.running) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
+
   Future<void> rescan() async {
+    if (!ref.mounted) return;
     if (state.running) {
       _rescanPending = true;
       return;
@@ -127,23 +159,36 @@ class ScanController extends Notifier<ScanProgress> {
   Future<void> removeFolder(String path) async {
     final controller = ref.read(settingsControllerProvider.notifier);
     await controller.updatePreferences(
-      ref
-          .read(settingsControllerProvider)
-          .copyWith(libraryFolders: _folders.where((p) => p != path).toList()),
+      (s) => s.copyWith(
+        libraryFolders: s.libraryFolders.where((p) => p != path).toList(),
+      ),
     );
   }
 
   Future<void> importPaths(List<String> paths) async {
-    final folders = <String>[..._folders];
-    for (final path in paths) {
-      if (await FileSystemEntity.isDirectory(path) && !folders.contains(path)) {
-        folders.add(path);
-      }
-    }
     final controller = ref.read(settingsControllerProvider.notifier);
-    await controller.updatePreferences(
-      ref.read(settingsControllerProvider).copyWith(libraryFolders: folders),
-    );
+    await controller.ready;
+    final dropped = [
+      for (final path in paths)
+        if (await FileSystemEntity.isDirectory(path)) p.normalize(path),
+    ];
+    if (!ref.mounted) return;
+    List<String> missingFrom(List<String> folders) => [
+      for (final folder in dropped)
+        if (!folders.any((known) => p.equals(known, folder))) folder,
+    ];
+    final known = ref.read(settingsControllerProvider).libraryFolders;
+    if (missingFrom(known).isNotEmpty) {
+      await controller.updatePreferences(
+        (s) => s.copyWith(
+          libraryFolders: [
+            ...s.libraryFolders,
+            ...missingFrom(s.libraryFolders),
+          ],
+        ),
+      );
+    }
+    if (!ref.mounted) return;
     if (state.running) {
       _pendingPaths.addAll(paths);
       return;

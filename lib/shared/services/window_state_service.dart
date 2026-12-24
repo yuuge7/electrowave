@@ -2,6 +2,7 @@ import 'package:screen_retriever/screen_retriever.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:window_manager/window_manager.dart';
@@ -18,6 +19,10 @@ class WindowStateService with WindowListener {
   bool mini = false;
   Rect? _normal;
   bool _normalMaximized = false;
+
+  /// Bounds to go back to from a maximized window. The window manager only
+  /// reports the maximized ones while it is maximized.
+  Rect? _restored;
   Future<void> _saving = Future.value();
   Future<File> get _file async =>
       File(p.join((await appDataDirectory()).path, 'window.json'));
@@ -28,10 +33,16 @@ class WindowStateService with WindowListener {
       if (await file.exists()) {
         final json =
             jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+        final displays = await screenRetriever.getAllDisplays();
+        var widest = 720.0, tallest = 520.0;
+        for (final display in displays) {
+          widest = max(widest, display.size.width);
+          tallest = max(tallest, display.size.height);
+        }
         await windowManager.setSize(
           Size(
-            (json['width'] as num).toDouble().clamp(720, 3000),
-            (json['height'] as num).toDouble().clamp(520, 2000),
+            (json['width'] as num).toDouble().clamp(720, widest),
+            (json['height'] as num).toDouble().clamp(520, tallest),
           ),
         );
         // Center on the active display so unplugged monitors never strand it.
@@ -41,7 +52,6 @@ class WindowStateService with WindowListener {
         if (x != null && y != null) {
           final size = await windowManager.getSize();
           final bounds = Rect.fromLTWH(x, y, size.width, size.height);
-          final displays = await screenRetriever.getAllDisplays();
           final visible = displays.any((d) {
             final origin = d.visiblePosition ?? Offset.zero;
             final area = d.visibleSize ?? d.size;
@@ -52,6 +62,7 @@ class WindowStateService with WindowListener {
           });
           if (visible) await windowManager.setPosition(Offset(x, y));
         }
+        _restored = await windowManager.getBounds();
         if (json['maximized'] == true) await windowManager.maximize();
       }
     } catch (e, st) {
@@ -66,9 +77,11 @@ class WindowStateService with WindowListener {
   }
 
   Future<void> _save() async {
-    if (mini || await windowManager.isMinimized()) return;
     try {
-      final bounds = await windowManager.getBounds();
+      if (mini || await windowManager.isMinimized()) return;
+      final maximized = await windowManager.isMaximized();
+      if (!maximized) _restored = await windowManager.getBounds();
+      final bounds = _restored ?? await windowManager.getBounds();
       final file = await _file;
       final temp = File('${file.path}.tmp');
       await temp.writeAsString(
@@ -77,7 +90,7 @@ class WindowStateService with WindowListener {
           'y': bounds.top,
           'width': bounds.width,
           'height': bounds.height,
-          'maximized': await windowManager.isMaximized(),
+          'maximized': maximized,
         }),
         flush: true,
       );
@@ -100,8 +113,8 @@ class WindowStateService with WindowListener {
     if (value == mini) return;
     if (value) {
       await save();
-      _normal = await windowManager.getBounds();
       _normalMaximized = await windowManager.isMaximized();
+      _normal = _normalMaximized ? _restored : await windowManager.getBounds();
       mini = true;
       if (await windowManager.isMaximized()) await windowManager.unmaximize();
       await windowManager.setMinimumSize(const Size(360, 160));

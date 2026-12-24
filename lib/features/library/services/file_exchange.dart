@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../../../core/database/app_database.dart';
+import '../../../core/file_paths.dart';
 import '../../player/services/metadata_scanner.dart';
 
 class PlaylistImportResult {
@@ -24,18 +25,32 @@ class FileExchange {
         paths.add(p.normalize(value));
         continue;
       }
-      final uri = Uri.tryParse(value);
-      if (uri?.hasScheme ?? false) {
-        if (uri!.scheme != 'file') continue; // Local files only.
-        paths.add(uri.toFilePath(windows: Platform.isWindows));
-      } else {
+      // A scheme needs its slashes: "Re:Zero.mp3" is a file name.
+      final scheme = RegExp(
+        r'^([A-Za-z][A-Za-z0-9+.-]*):/',
+      ).firstMatch(value)?.group(1)?.toLowerCase();
+      if (scheme == 'file') {
+        try {
+          paths.add(
+            p.normalize(
+              Uri.parse(value).toFilePath(windows: Platform.isWindows),
+            ),
+          );
+        } on Object {
+          paths.add(value); // Not a usable path: reported as skipped.
+        }
+      } else if (scheme == null) {
         paths.add(
           p.normalize(
             p.isAbsolute(value)
                 ? value
                 : p.join(
                     p.dirname(playlistPath),
-                    value.replaceAll('\\', p.separator),
+                    // Written on Windows. Next to a slash, a backslash is part
+                    // of a Linux file name.
+                    value.contains('/')
+                        ? value
+                        : value.replaceAll('\\', p.separator),
                   ),
           ),
         );
@@ -49,20 +64,37 @@ class FileExchange {
     final contents = await file
         .readAsString(encoding: utf8)
         .catchError((_) => file.readAsString(encoding: latin1));
-    final paths = parseM3u(contents, path);
-    await MetadataScanner(db).scanPaths(paths, reviveDeleted: true);
-    final ids = <int>[];
+    final entries = parseM3u(contents, path);
+    final before = await db.select(db.tracks).get();
+    final trusted = {
+      ?networkHost(p.absolute(path)),
+      for (final track in before) ?networkHost(track.filePath),
+    };
+    final usable = <String>[];
     var skipped = 0;
-    for (final path in paths) {
-      final track =
-          await (db.select(
-                db.tracks,
-              )..where((t) => t.filePath.equals(p.normalize(p.absolute(path)))))
-              .getSingleOrNull();
-      if (track == null || !await File(path).exists()) {
+    for (final entry in entries) {
+      // Merely asking Windows whether \\server\share\x exists signs in to that
+      // server, so a downloaded playlist must not get to pick the server.
+      final host = Platform.isWindows ? networkHost(entry) : null;
+      final allowed = host == null || trusted.contains(host);
+      if (allowed && await FileSystemEntity.isFile(entry)) {
+        usable.add(entry);
+      } else {
+        skipped++;
+      }
+    }
+    await MetadataScanner(db).scanPaths(usable, reviveDeleted: true);
+    final known = {
+      for (final track in await db.select(db.tracks).get())
+        if (!track.isDeleted) pathKey(track.filePath): track.id,
+    };
+    final ids = <int>[];
+    for (final entry in usable) {
+      final id = known[pathKey(p.absolute(entry))];
+      if (id == null) {
         skipped++;
       } else {
-        ids.add(track.id);
+        ids.add(id);
       }
     }
     final id = await db.createPlaylist(p.basenameWithoutExtension(path));
@@ -73,13 +105,21 @@ class FileExchange {
   Future<void> exportPlaylist(String path, List<Track> tracks) async {
     final lines = <String>['#EXTM3U'];
     for (final track in tracks) {
-      final relative = p.relative(track.filePath, from: p.dirname(path));
+      var relative = p.relative(track.filePath, from: p.dirname(path));
+      if (Platform.isWindows) relative = relative.replaceAll('\\', '/');
+      // Names the reader would otherwise take for a comment, trim or convert.
+      if (RegExp(
+            r'^[#\s]|^[^/]*\\|^[A-Za-z][A-Za-z0-9+.-]*:/(?!/)',
+          ).hasMatch(relative) &&
+          !p.isAbsolute(relative)) {
+        relative = './$relative';
+      }
       final title = '${track.artist} - ${track.title}'.replaceAll(
         RegExp(r'[\r\n]'),
         ' ',
       );
       lines.add('#EXTINF:${track.durationMs ~/ 1000},$title');
-      lines.add(relative.replaceAll('\\', '/'));
+      lines.add(relative);
     }
     await File(
       path,

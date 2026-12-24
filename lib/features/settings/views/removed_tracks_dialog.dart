@@ -92,16 +92,42 @@ class RemovedTracksDialog extends ConsumerWidget {
       ),
       actions: [
         TextButton(
-          onPressed: () async {
-            final removed = await database.emptyTrash();
-            if (!context.mounted) return;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('$removed tracks deleted permanently.'),
-                backgroundColor: colors.accent,
-              ),
-            );
-          },
+          onPressed: removedAsync.value?.isEmpty ?? true
+              ? null
+              : () async {
+                  final confirmed = await showDialog<bool>(
+                    context: context,
+                    builder: (context) => AlertDialog(
+                      title: const Text('Delete permanently?'),
+                      content: const Text(
+                        'Play counts, listening time and playlist entries of these '
+                        'tracks are deleted for good. The music files stay on disk.',
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(context, false),
+                          child: const Text('Cancel'),
+                        ),
+                        TextButton(
+                          onPressed: () => Navigator.pop(context, true),
+                          child: const Text(
+                            'Delete',
+                            style: TextStyle(color: Colors.redAccent),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                  if (confirmed != true) return;
+                  final removed = await database.emptyTrash();
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text('$removed tracks deleted permanently.'),
+                      backgroundColor: colors.accent,
+                    ),
+                  );
+                },
           child: const Text(
             'Empty list',
             style: TextStyle(color: Colors.redAccent),

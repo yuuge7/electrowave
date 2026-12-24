@@ -66,6 +66,10 @@ void writeId3Tags(
     if (hasTag && (header[5] & 0x80) != 0) {
       throw UnsupportedError('Unsynchronized ID3 tags are read-only');
     }
+    // The year is TDRC in ID3v2.4 and TYER before that.
+    final frames = {...textFrames};
+    final year = frames.remove('TDRC');
+    if (year != null) frames[version == 3 ? 'TYER' : 'TDRC'] = year;
     int syncSize(List<int> bytes) =>
         bytes.fold(0, (int size, byte) => (size << 7) | (byte & 127));
     List<int> sizeBytes(int length, {bool sync = false}) => sync
@@ -99,13 +103,20 @@ void writeId3Tags(
         offset = length;
       }
       final replaced = {
-        ...textFrames.keys,
+        ...frames.keys,
+        // Both spellings of the year, or the stale one would survive.
+        if (year != null) ...const {'TYER', 'TDRC'},
         if (rating != null) 'POPM',
         if (artwork != null) 'APIC',
       };
       while (offset + 10 <= body.length) {
+        if (body[offset] == 0) break; // Padding.
         final name = latin1.decode(body.sublist(offset, offset + 4));
-        if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(name)) break;
+        if (!RegExp(r'^[A-Z0-9]{4}$').hasMatch(name)) {
+          // Older iTunes writes v2.4 frame sizes the v2.3 way, which puts the
+          // reader in the middle of a frame. Carrying on would drop the rest.
+          throw const FormatException('Unreadable ID3 frame');
+        }
         final length = version == 4
             ? syncSize(body.sublist(offset + 4, offset + 8))
             : ByteData.sublistView(body).getUint32(offset + 4);
@@ -135,7 +146,7 @@ void writeId3Tags(
       kept.add(value);
     }
 
-    for (final entry in textFrames.entries) {
+    for (final entry in frames.entries) {
       if (entry.value.isEmpty) continue;
       if (version == 4) {
         frame(entry.key, [3, ...utf8.encode(entry.value)]);

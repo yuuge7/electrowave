@@ -87,6 +87,7 @@ class _TrackPickerDialogState extends ConsumerState<TrackPickerDialog> {
     _preview = PreviewPlayer(
       ref.read(playerProvider),
       settings: ref.read(settingsControllerProvider),
+      volume: () => ref.read(playerVolumeProvider),
     );
   }
 
