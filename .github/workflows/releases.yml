@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Pinned so a new Flutter release cannot break or change a build by itself.
+# Raise it on purpose, after `flutter analyze` and `flutter test` pass on it.
+env:
+  FLUTTER_VERSION: '3.47.9'
+
 jobs:
   # --- LINUX PRODUCTION BUILD ---
   build-linux:
@@ -54,6 +59,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
 
       - name: Install Flutter packages
         run: flutter pub get
@@ -212,6 +218,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: ${{ env.FLUTTER_VERSION }}
 
       - name: Install Flutter packages
         run: flutter pub get
@@ -219,7 +226,10 @@ jobs:
       - name: Enable Windows Desktop
         run: flutter config --enable-windows-desktop
 
+      # Bash stops at the first failure; PowerShell would only report the last
+      # command, so analyzer errors would pass unnoticed.
       - name: Analyze and test
+        shell: bash
         run: |
           flutter analyze
           flutter test
