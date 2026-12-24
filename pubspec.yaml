@@ -19,6 +19,7 @@ dependencies:
   drift: ^2.34.0
   path_provider: ^2.1.6
   path: ^1.9.1
+  crypto: ^3.0.7
   audio_metadata_reader: ^1.8.1
   file_picker: ^8.0.0
   data_table_2: ^2.7.2

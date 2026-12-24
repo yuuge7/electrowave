@@ -44,9 +44,43 @@ class AppVersion implements Comparable<AppVersion> {
 String releasePage(AppVersion version) =>
     'https://github.com/yuuge7/electrowave/releases/tag/v$version';
 
-/// Reads the version of the newest published release. This is the app's only
-/// network request; it says nothing about the user, the library or the
-/// installed version. Nothing is downloaded or installed.
+/// The newest published release. [installer] is null when the release has no
+/// Windows installer, or none whose content could be verified.
+class LatestRelease {
+  const LatestRelease(this.version, {this.installer});
+
+  final AppVersion version;
+  final ({int size, String sha256})? installer;
+
+  static const _largestInstaller = 300 * 1024 * 1024;
+
+  static LatestRelease parse(Object? json) {
+    final tag = json is Map ? json['tag_name'] : null;
+    final version = tag is String ? AppVersion.tryParse(tag) : null;
+    if (version == null) {
+      throw const FormatException('Release has no usable version');
+    }
+    final assets = (json as Map)['assets'];
+    for (final asset in assets is List ? assets : const []) {
+      if (asset case {
+        'name': 'electrowave-setup.msi',
+        'size': final int size,
+        'digest': final String digest,
+      } when size > 0 && size <= _largestInstaller) {
+        final hash = RegExp(r'^sha256:([0-9a-f]{64})$').firstMatch(digest);
+        if (hash == null) continue;
+        return LatestRelease(
+          version,
+          installer: (size: size, sha256: hash[1]!),
+        );
+      }
+    }
+    return LatestRelease(version);
+  }
+}
+
+/// Asks which release is the newest. The request says nothing about the user,
+/// the library or the installed version, and downloads nothing.
 class UpdateChecker {
   UpdateChecker({Uri? endpoint, this.timeout = const Duration(seconds: 15)})
     : endpoint =
@@ -60,7 +94,7 @@ class UpdateChecker {
   final Duration timeout;
 
   /// Drafts and prereleases are left out by the endpoint itself.
-  Future<AppVersion> latest() async {
+  Future<LatestRelease> latest() async {
     final client = HttpClient()..userAgent = 'Electrowave';
     try {
       return await _latest(client).timeout(timeout);
@@ -69,7 +103,7 @@ class UpdateChecker {
     }
   }
 
-  Future<AppVersion> _latest(HttpClient client) async {
+  Future<LatestRelease> _latest(HttpClient client) async {
     final request = await client.getUrl(endpoint);
     request.headers.set(
       HttpHeaders.acceptHeader,
@@ -88,12 +122,6 @@ class UpdateChecker {
         throw const HttpException('Update response is too large');
       }
     }
-    final json = jsonDecode(utf8.decode(bytes));
-    final tag = json is Map ? json['tag_name'] : null;
-    final version = tag is String ? AppVersion.tryParse(tag) : null;
-    if (version == null) {
-      throw const FormatException('Release has no usable version');
-    }
-    return version;
+    return LatestRelease.parse(jsonDecode(utf8.decode(bytes)));
   }
 }

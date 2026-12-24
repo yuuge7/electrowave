@@ -62,6 +62,7 @@ class AppSettings {
     this.inactivityStopMinutes = 0,
     this.checkForUpdates = true,
     this.announcedUpdate,
+    this.updatingTo,
   });
 
   /// Ask GitHub for the newest version at startup and once a day.
@@ -69,6 +70,9 @@ class AppSettings {
 
   /// Version the user has already been told about, so it is said only once.
   final String? announcedUpdate;
+
+  /// The version the app was closed to install. Empty once that was looked at.
+  final String? updatingTo;
 
   final double eqPreampDb;
   final double crossfadeSeconds;
@@ -114,6 +118,7 @@ class AppSettings {
     int? inactivityStopMinutes,
     bool? checkForUpdates,
     String? announcedUpdate,
+    String? updatingTo,
   }) {
     return AppSettings(
       eqPreampDb: eqPreampDb ?? this.eqPreampDb,
@@ -135,6 +140,7 @@ class AppSettings {
           inactivityStopMinutes ?? this.inactivityStopMinutes,
       checkForUpdates: checkForUpdates ?? this.checkForUpdates,
       announcedUpdate: announcedUpdate ?? this.announcedUpdate,
+      updatingTo: updatingTo ?? this.updatingTo,
     );
   }
 
@@ -155,6 +161,7 @@ class AppSettings {
     'inactivityStopMinutes': inactivityStopMinutes,
     'checkForUpdates': checkForUpdates,
     'announcedUpdate': announcedUpdate,
+    'updatingTo': updatingTo,
   };
 
   static AppSettings fromJson(Map<String, dynamic> json) {
@@ -234,6 +241,10 @@ class AppSettings {
         _ => 0,
       },
       checkForUpdates: json['checkForUpdates'] != false,
+      updatingTo: switch (json['updatingTo']) {
+        final String version => version,
+        _ => null,
+      },
       announcedUpdate: switch (json['announcedUpdate']) {
         final String version => version,
         _ => null,

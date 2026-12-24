@@ -5,8 +5,10 @@ import 'package:electrowave/features/settings/providers/settings_provider.dart';
 import 'package:electrowave/features/settings/providers/update_provider.dart';
 import 'package:electrowave/features/settings/services/settings_persistence.dart';
 import 'package:electrowave/features/settings/services/update_checker.dart';
+import 'package:electrowave/features/settings/services/update_installer.dart';
 import 'package:electrowave/features/settings/views/update_settings.dart';
 import 'package:electrowave/shared/theme/app_theme.dart';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -25,10 +27,33 @@ class FakeChecker extends UpdateChecker {
   AppVersion? answer;
   int calls = 0;
   @override
-  Future<AppVersion> latest() async {
+  Future<LatestRelease> latest() async {
     calls++;
-    return answer ?? (throw const SocketException('offline'));
+    return LatestRelease(
+      answer ?? (throw const SocketException('offline')),
+      installer: (size: 3, sha256: 'a' * 64),
+    );
   }
+}
+
+class FakeInstaller extends UpdateInstaller {
+  FakeInstaller({this.supported = true});
+  @override
+  final bool supported;
+  bool offline = false;
+  final started = <String>[];
+  @override
+  Future<File> download(
+    LatestRelease release, {
+    void Function(double progress)? onProgress,
+  }) async {
+    if (offline) throw const SocketException('offline');
+    onProgress?.call(0.5);
+    return File('setup-${release.version}.msi');
+  }
+
+  @override
+  Future<void> start(File installer) async => started.add(installer.path);
 }
 
 void main() {
@@ -54,7 +79,7 @@ void main() {
       server.listen((request) => answer(request).ignore());
     });
     tearDown(() => server.close(force: true));
-    Future<AppVersion> latest() => HttpOverrides.runWithHttpOverrides(
+    Future<LatestRelease> latest() => HttpOverrides.runWithHttpOverrides(
       () => UpdateChecker(
         endpoint: Uri.parse('http://127.0.0.1:${server.port}/latest'),
         timeout: const Duration(seconds: 1),
@@ -71,7 +96,7 @@ void main() {
         );
         await request.response.close();
       };
-      expect('${await latest()}', '1.0.16');
+      expect('${(await latest()).version}', '1.0.16');
       expect(headers['user-agent'], 'Electrowave');
       expect(headers.keys, isNot(contains('cookie')));
     });
@@ -94,14 +119,110 @@ void main() {
     });
   });
 
+  test('only a verifiable Windows installer is offered for download', () {
+    LatestRelease release(Object? assets) =>
+        LatestRelease.parse({'tag_name': 'v1.0.18', 'assets': assets});
+    final good = {
+      'name': 'electrowave-setup.msi',
+      'size': 5,
+      'digest': 'sha256:${'0f' * 32}',
+      'browser_download_url': 'https://evil.test/x.msi',
+    };
+    expect(release([{}, 3, good]).installer, (size: 5, sha256: '0f' * 32));
+    for (final assets in [
+      null,
+      'x',
+      <Object>[],
+      [
+        {...good, 'digest': null},
+      ],
+      [
+        {...good, 'digest': 'md5:1234'},
+      ],
+      [
+        {...good, 'size': 1 << 40},
+      ],
+      [
+        {...good, 'name': 'other.msi'},
+      ],
+    ]) {
+      expect(release(assets).installer, isNull, reason: '$assets');
+    }
+    expect(
+      '${UpdateInstaller.installerAddress(const AppVersion(1, 0, 18))}',
+      'https://github.com/yuuge7/electrowave/releases/download/v1.0.18/'
+          'electrowave-setup.msi',
+    );
+  });
+
+  test('a download is kept only if it is the published file', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    var status = 200;
+    server.listen((request) async {
+      request.response
+        ..statusCode = status
+        ..add([1, 2, 3, 4]);
+      await request.response.close();
+    });
+    final installer = UpdateInstaller(
+      address: (_) => Uri.parse('http://127.0.0.1:${server.port}/'),
+    );
+    final hash = '${sha256.convert([1, 2, 3, 4])}';
+    final seen = <double>[];
+    Future<File> download(int size, String hash) =>
+        HttpOverrides.runWithHttpOverrides(
+          () => installer.download(
+            LatestRelease(
+              const AppVersion(1, 0, 18),
+              installer: (size: size, sha256: hash),
+            ),
+            onProgress: seen.add,
+          ),
+          RealHttp(),
+        );
+    final file = await download(4, hash);
+    expect(await file.readAsBytes(), [1, 2, 3, 4]);
+    expect(seen.last, 1);
+    await installer.discard(file);
+    expect(file.parent.existsSync(), false);
+
+    await expectLater(download(4, 'a' * 64), throwsA(isA<HttpException>()));
+    await expectLater(download(3, hash), throwsA(isA<HttpException>()));
+    await expectLater(download(5, hash), throwsA(isA<HttpException>()));
+    status = 404;
+    await expectLater(download(4, hash), throwsA(isA<HttpException>()));
+  });
+
+  test('only the installed Windows copy updates itself', () async {
+    final local = await Directory.systemTemp.createTemp('ew-local-');
+    addTearDown(() => local.delete(recursive: true));
+    bool supported(List<String> folder) => UpdateInstaller(
+      executable: [local.path, ...folder, 'electrowave.exe'].join('/'),
+      environment: {'LOCALAPPDATA': local.path},
+    ).supported;
+    const installed = ['Programs', 'Electrowave'];
+    expect(supported(installed), Platform.isWindows);
+    expect(supported(['Downloads', 'electrowave']), false);
+    final marker = File([local.path, ...installed, 'portable'].join('/'));
+    await marker.create(recursive: true);
+    expect(supported(installed), false);
+  });
+
   ProviderContainer container(
     FakeChecker checker, {
     AppSettings settings = const AppSettings(),
     bool automatic = false,
+    UpdateInstaller? installer,
+    Future<void> Function()? close,
   }) => ProviderContainer(
     overrides: [
       settingsPersistenceProvider.overrideWithValue(MemorySettings(settings)),
-      settingsControllerProvider.overrideWith(QuietSettings.new),
+      settingsControllerProvider.overrideWith(() => QuietSettings(settings)),
+      updateInstallerProvider.overrideWithValue(
+        installer ?? FakeInstaller(supported: false),
+      ),
+      closeAppProvider.overrideWithValue(close ?? () async {}),
       installedVersionProvider.overrideWith(
         (_) async => const AppVersion(1, 0, 15),
       ),
@@ -145,6 +266,59 @@ void main() {
     expect(scope.read(settingsControllerProvider).checkForUpdates, false);
   });
 
+  testWidgets('an installed copy downloads, installs and closes', (
+    tester,
+  ) async {
+    final installer = FakeInstaller()..offline = true;
+    var closed = 0;
+    final scope = container(
+      FakeChecker(const AppVersion(1, 0, 16)),
+      installer: installer,
+      close: () async => closed++,
+    );
+    addTearDown(scope.dispose);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: scope,
+        child: MaterialApp(
+          theme: buildAppTheme(Brightness.dark),
+          home: const Scaffold(body: UpdateSettings()),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Check now'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Could not download'), findsOneWidget);
+    expect(closed, 0);
+
+    installer.offline = false;
+    await tester.tap(find.text('Update'));
+    await tester.pumpAndSettle();
+    expect(installer.started, ['setup-1.0.16.msi']);
+    expect(closed, 1);
+    expect(scope.read(settingsControllerProvider).updatingTo, '1.0.16');
+  });
+
+  test('the next start tells whether an update was installed', () async {
+    for (final (wanted, phase) in [
+      ('1.0.16', UpdatePhase.installFailed),
+      ('1.0.15', UpdatePhase.idle),
+      (null, UpdatePhase.idle),
+    ]) {
+      final scope = container(
+        FakeChecker(null),
+        settings: AppSettings(updatingTo: wanted),
+      );
+      scope.read(updateControllerProvider);
+      await pumpEventQueue();
+      expect(scope.read(updateControllerProvider).phase, phase);
+      expect(scope.read(settingsControllerProvider).updatingTo ?? '', isEmpty);
+      scope.dispose();
+    }
+  });
+
   testWidgets(
     'automatic checks repeat daily, honour the switch, fail quietly',
     (tester) async {
@@ -174,10 +348,15 @@ void main() {
   );
 
   test('the choice survives a restart and defaults to on', () {
-    const off = AppSettings(checkForUpdates: false, announcedUpdate: '1.0.16');
+    const off = AppSettings(
+      checkForUpdates: false,
+      announcedUpdate: '1.0.16',
+      updatingTo: '1.0.17',
+    );
     final restored = AppSettings.fromJson(off.toJson());
     expect(restored.checkForUpdates, false);
     expect(restored.announcedUpdate, '1.0.16');
+    expect(restored.updatingTo, '1.0.17');
     expect(AppSettings.fromJson({}).checkForUpdates, true);
   });
 }
@@ -187,8 +366,10 @@ class RealHttp extends HttpOverrides {}
 
 /// Settings without the audio player behind them.
 class QuietSettings extends SettingsController {
+  QuietSettings(this.initial);
+  final AppSettings initial;
   @override
-  AppSettings build() => const AppSettings();
+  AppSettings build() => initial;
   @override
   Future<void> updatePreferences(
     AppSettings Function(AppSettings current) change, {

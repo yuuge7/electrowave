@@ -210,9 +210,26 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
   }
 
   /// Says once per version that there is a new one; the dot on Settings stays.
-  void _announceUpdate(UpdateState update) {
+  void _announceUpdate(UpdateState? before, UpdateState update) {
+    if (_mini) return;
     final version = update.version;
-    if (version == null || _mini) return;
+    final news = before?.phase == update.phase
+        ? null
+        : switch (update.phase) {
+            UpdatePhase.downloading =>
+              'Downloading Electrowave $version. The app closes and reopens '
+                  'by itself.',
+            UpdatePhase.downloadFailed =>
+              'Could not download Electrowave $version.',
+            UpdatePhase.installFailed => updateNotInstalled,
+            _ => null,
+          };
+    if (news != null) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(news)));
+    }
+    if (version == null || update.phase != UpdatePhase.available) return;
     final name = '$version';
     if (ref.read(settingsControllerProvider).announcedUpdate == name) return;
     unawaited(
@@ -220,13 +237,17 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
           .read(settingsControllerProvider.notifier)
           .updatePreferences((s) => s.copyWith(announcedUpdate: name)),
     );
+    final controller = ref.read(updateControllerProvider.notifier);
+    final canInstall = controller.canInstall;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         duration: const Duration(seconds: 12),
         content: Text('Electrowave $name is available.'),
         action: SnackBarAction(
-          label: 'View release',
-          onPressed: () => openReleasePage(context, version),
+          label: canInstall ? 'Update' : 'View release',
+          onPressed: canInstall
+              ? controller.install
+              : () => openReleasePage(context, version),
         ),
       ),
     );
@@ -453,7 +474,7 @@ class _MainShellState extends ConsumerState<MainShell> with TrayListener {
         );
       }
     });
-    ref.listen(updateControllerProvider, (_, next) => _announceUpdate(next));
+    ref.listen(updateControllerProvider, _announceUpdate);
     final updateAvailable = ref.watch(
       updateControllerProvider.select((s) => s.version != null),
     );

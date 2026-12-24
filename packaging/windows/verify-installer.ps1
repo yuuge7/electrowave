@@ -26,6 +26,10 @@ $keys = @(Rows 'SELECT `Key` FROM `Registry`' | ForEach-Object { $_.Values[0] })
 foreach ($extension in @('.mp3', '.flac', '.m3u8')) {
     if (!($keys | Where-Object { $_ -eq "Software\Classes\$extension\OpenWithProgids" })) { throw "Missing $extension association" }
 }
+$dialogs = @(Rows 'SELECT `Dialog` FROM `Dialog`' | ForEach-Object { $_.Values[0] })
+foreach ($dialog in @('StartDlg', 'ProgressDlg', 'ExitDialog', 'FatalError', 'UserExit')) {
+    if ($dialogs -notcontains $dialog) { throw "Missing setup screen: $dialog" }
+}
 $properties = @{}
 Rows 'SELECT `Property`, `Value` FROM `Property`' | ForEach-Object { $properties[$_.Values[0]] = $_.Values[1] }
 $versionLine = Get-Content -LiteralPath (Join-Path $repo 'pubspec.yaml') | Where-Object { $_ -match '^version:' } | Select-Object -First 1

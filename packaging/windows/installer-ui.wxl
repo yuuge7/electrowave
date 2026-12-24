@@ -1,0 +1,11 @@
+<!-- Replaces texts of the WixToolset.UI.wixext dialogs. -->
+<WixLocalization Culture="en-US" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="ExitDialogTitle" Value="{\WixUI_Font_Bigger}[SetupDone]" />
+  <String Id="ExitDialogDescription" Value="Everything went well. Click Finish to close setup." />
+  <String Id="FatalErrorTitle" Value="{\WixUI_Font_Bigger}[SetupFailed]" />
+  <String Id="FatalErrorDescription1" Value="Something went wrong and setup undid its changes." />
+  <String Id="FatalErrorDescription2" Value="Close Electrowave if it is open, then run setup again." />
+  <String Id="UserExitTitle" Value="{\WixUI_Font_Bigger}Setup was cancelled" />
+  <String Id="UserExitDescription1" Value="Nothing was changed on this computer." />
+  <String Id="UserExitDescription2" Value="Run setup again whenever you like." />
+</WixLocalization>

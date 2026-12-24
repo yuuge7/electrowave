@@ -1,6 +1,6 @@
 # Electrowave
 
-An offline music library and player for Windows and Linux. Your own files, no accounts, no telemetry and no streaming. The only network request is an update check that asks GitHub for the latest version number at startup and once a day; it sends nothing about you or your library, installs nothing, and can be turned off in Settings → About.
+An offline music library and player for Windows and Linux. Your own files, no accounts, no telemetry and no streaming. The only network requests are for updates. A check asks GitHub for the latest version at startup and once a day; it sends nothing about you or your library and can be turned off in Settings → About. Nothing is downloaded or installed until you press Update.
 
 ## Listen and organize
 
@@ -53,7 +53,7 @@ Choose an automatic-backup folder in Settings to save weekly backups at startup 
 
 Download a [release](../../releases).
 
-- Windows: run `electrowave-setup.msi` for a per-user installation with Start menu, uninstaller and Open with associations. The ZIP remains available; extract all files and run `electrowave.exe`.
+- Windows: run `electrowave-setup.msi` for a per-user installation with Start menu, uninstaller and Open with associations. The last setup screen says whether it was installed. After that, Update in Settings → About downloads the next version, checks it against the checksum GitHub publishes, and installs it without setup screens while the app restarts. The ZIP remains available; extract all files and run `electrowave.exe`. ZIP and Linux copies are updated by hand.
 - Debian/Ubuntu: `sudo apt install ./electrowave-linux-installer.deb`
 - Fedora/RHEL: `sudo dnf install ./electrowave-linux-installer.rpm`
 - Arch/CachyOS: `sudo pacman -U electrowave.pkg.tar.zst`
@@ -106,7 +106,7 @@ are played and read, while library changes stay in the temporary copy.
 
 `build_desktop.yml` and `releases.yml` retain the existing desktop build/publishing structure. Both run analysis and unit/widget tests before building. Releases additionally build and verify the Windows MSI. No workflow is triggered or release published by a local build.
 
-Every push to `main` publishes a release. Its version is the first two numbers in `pubspec.yaml` plus the workflow's run number, and the workflow builds the app and installers with that same version, because the update check compares it with the release tag.
+Every push to `main` publishes a release. Its version is the first two numbers in `pubspec.yaml` plus the workflow's run number, and the workflow builds the app and installers with that same version, because the update check compares it with the release tag. Keep the name `electrowave-setup.msi`: installed copies download their update by that name.
 
 The repo intentionally omits Android, iOS and web application scaffolding. `web/music.png` remains because desktop icons and packaging use it. macOS runner sources are retained but are not part of the release matrix.
 

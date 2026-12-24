@@ -21,6 +21,9 @@ Future<void> openReleasePage(BuildContext context, AppVersion version) async {
   }
 }
 
+const updateNotInstalled =
+    'The update was not installed. You still have the version from before.';
+
 /// The update rows of Settings → About.
 class UpdateSettings extends ConsumerWidget {
   const UpdateSettings({super.key});
@@ -30,7 +33,7 @@ class UpdateSettings extends ConsumerWidget {
     final colors = context.colors;
     final update = ref.watch(updateControllerProvider);
     final version = update.version;
-    final checking = update.phase == UpdatePhase.checking;
+    final controller = ref.read(updateControllerProvider.notifier);
     final shape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(8),
     );
@@ -51,17 +54,38 @@ class UpdateSettings extends ConsumerWidget {
             UpdatePhase.available => 'Version $version is available',
             UpdatePhase.failed =>
               'Could not check. Try again when you are online.',
+            UpdatePhase.downloading =>
+              'Downloading version $version, '
+                  '${(update.progress * 100).floor()}%',
+            UpdatePhase.installing =>
+              'Installing version $version. Electrowave reopens by itself.',
+            UpdatePhase.downloadFailed =>
+              'Could not download version $version. Try again.',
+            UpdatePhase.installFailed => updateNotInstalled,
           }, style: TextStyle(color: colors.textFaint)),
-          trailing: version != null
-              ? FilledButton(
+          trailing: version == null
+              ? TextButton(
+                  onPressed: update.busy ? null : controller.check,
+                  child: const Text('Check now'),
+                )
+              : controller.canInstall
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextButton(
+                      onPressed: () => openReleasePage(context, version),
+                      child: const Text('View release'),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: update.busy ? null : controller.install,
+                      child: const Text('Update'),
+                    ),
+                  ],
+                )
+              : FilledButton(
                   onPressed: () => openReleasePage(context, version),
                   child: const Text('View release'),
-                )
-              : TextButton(
-                  onPressed: checking
-                      ? null
-                      : ref.read(updateControllerProvider.notifier).check,
-                  child: const Text('Check now'),
                 ),
         ),
         const SizedBox(height: 8),

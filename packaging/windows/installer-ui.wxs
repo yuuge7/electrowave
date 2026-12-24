@@ -1,0 +1,84 @@
+<!--
+  The setup screens: start, progress, and one that says how it ended.
+  Without them Windows Installer only flashes a small progress box, which looks
+  the same whether the app was installed or not.
+
+  Dialogs that are not defined here come from WixToolset.UI.wixext. Their texts
+  are in installer-ui.wxl.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <WixVariable Id="WixUIDialogBmp" Value="$(DialogImage)" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(BannerImage)" />
+
+    <!-- Also shown when setup stops before the actions below have run. -->
+    <Property Id="SetupFailed" Value="Electrowave was not installed" />
+    <Property Id="SetupDone" Value="Setup finished" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open Electrowave now" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Runs from the last screen, as the user and outside the installation. -->
+    <CustomAction Id="OpenApp" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]electrowave.exe&quot;" Return="asyncNoWait" />
+
+    <UI Id="ElectrowaveSetup">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="14" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="10" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="ExitDialog" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="VerifyReadyDlg" />
+
+      <Dialog Id="StartDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="Install" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Install">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="WixUI_Bmp_Dialog" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="40" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Bigger}Install [ProductName] [ProductVersion]" HideCondition="WIX_UPGRADE_DETECTED" />
+        <Control Id="UpdateTitle" Type="Text" X="135" Y="20" Width="220" Height="40" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="{\WixUI_Font_Bigger}Update to [ProductName] [ProductVersion]" ShowCondition="WIX_UPGRADE_DETECTED" />
+        <Control Id="Description" Type="Text" X="135" Y="70" Width="220" Height="60" Transparent="yes" NoPrefix="yes" Text="Installs for your Windows account only. No administrator rights needed." HideCondition="WIX_UPGRADE_DETECTED" />
+        <Control Id="UpdateDescription" Type="Text" X="135" Y="70" Width="220" Height="60" Transparent="yes" NoPrefix="yes" Hidden="yes" Text="Replaces the version you have now. Your library, playlists and settings stay." ShowCondition="WIX_UPGRADE_DETECTED" />
+      </Dialog>
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="OpenApp" Order="1" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <InstallUISequence>
+        <Show Dialog="StartDlg" Before="ProgressDlg" Condition="NOT Installed" />
+      </InstallUISequence>
+    </UI>
+
+    <!-- After the screens above, because Repair or Remove is chosen there. -->
+    <SetProperty Action="SayInstalled" Id="SetupDone" Value="[ProductName] is installed" Before="ExecuteAction" Sequence="ui" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SayUpdated" Id="SetupDone" Value="[ProductName] is updated" Before="ExecuteAction" Sequence="ui" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SayRepaired" Id="SetupDone" Value="[ProductName] is repaired" Before="ExecuteAction" Sequence="ui" Condition="Installed AND NOT REMOVE" />
+    <SetProperty Action="SayRemoved" Id="SetupDone" Value="[ProductName] is removed" Before="ExecuteAction" Sequence="ui" Condition="REMOVE = &quot;ALL&quot;" />
+    <SetProperty Action="SayNotInstalled" Id="SetupFailed" Value="[ProductName] was not installed" Before="ExecuteAction" Sequence="ui" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SayNotUpdated" Id="SetupFailed" Value="[ProductName] was not updated" Before="ExecuteAction" Sequence="ui" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+    <SetProperty Action="SayNotRepaired" Id="SetupFailed" Value="[ProductName] was not repaired" Before="ExecuteAction" Sequence="ui" Condition="Installed AND NOT REMOVE" />
+    <SetProperty Action="SayNotRemoved" Id="SetupFailed" Value="[ProductName] was not removed" Before="ExecuteAction" Sequence="ui" Condition="REMOVE = &quot;ALL&quot;" />
+
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>
